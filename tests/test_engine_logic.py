@@ -430,14 +430,14 @@ def test_cli_entry_mode_parsing_and_forwarding(monkeypatch, tmp_path):
     # Verify run_backtest forwards entry_mode into CRTConfig
     monkeypatch.undo()
     seen_cfgs = []
-    real_state_cls = backtest.StreamingCRTState
+    real_engine_factory = backtest.create_crt_engine
 
-    def capture_state(cfg, on_trade_close=None):
+    def capture_engine(cfg, on_trade_close=None):
         seen_cfgs.append(cfg)
-        return real_state_cls(cfg, on_trade_close=on_trade_close)
+        return real_engine_factory(cfg, on_trade_close=on_trade_close)
 
     monkeypatch.setattr(backtest, "stream_m1_parquet", lambda path, batch_size=32768: iter(()))
-    monkeypatch.setattr(backtest, "StreamingCRTState", capture_state)
+    monkeypatch.setattr(backtest, "create_crt_engine", capture_engine)
     backtest.run_backtest(
         data="dummy.parquet",
         entry_mode="retrace_50",

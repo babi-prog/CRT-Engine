@@ -19,7 +19,7 @@ from rich.table import Table
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core.aggregator import Bar, StreamingBarAggregator
-from core.engine import CRTConfig, ClosedTradeRecord, StreamingCRTState
+from core.engine import CRTConfig, ClosedTradeRecord, create_crt_engine
 from core.telemetry import enforce_rss_budget, get_current_rss_mb, get_peak_rss_mb
 
 
@@ -116,7 +116,13 @@ def run_backtest(
     summary_out: str = "./output/crt_summary.csv",
     show_ui: bool = True,
     session_filter: str = "all",
+    crt_model: str = "v1_mss",
     entry_mode: str = "market",
+    sl_buffer: float = 0.0,
+    min_c1_range_bps: float = 0.0,
+    htf_trend_filter: bool = False,
+    htf_ema_period: int = 120,
+    ltf_swing_lookback: int = 5,
 ) -> dict:
     trades_dir = os.path.dirname(os.path.abspath(trades_out))
     summary_dir = os.path.dirname(os.path.abspath(summary_out))
@@ -160,17 +166,23 @@ def run_backtest(
         min_atr_mult=min_atr_mult,
         min_rr=min_rr,
         tp_mode=tp_mode,
+        sl_buffer_pts=sl_buffer,
         risk_per_trade_usd=risk_usd,
         initial_equity=initial_equity,
         fee_bps_per_side=fee_bps,
         slippage_bps_per_side=slippage_bps,
         zero_friction=zero_friction,
         session_filter=session_filter,
+        crt_model=crt_model,
         entry_mode=entry_mode,
+        min_c1_range_bps=min_c1_range_bps,
+        htf_trend_filter=htf_trend_filter,
+        htf_ema_period=htf_ema_period,
+        ltf_swing_lookback=ltf_swing_lookback,
     )
 
     agg = StreamingBarAggregator(ny_anchor_hour_offset=ny_anchor_offset)
-    engine = StreamingCRTState(cfg, on_trade_close=on_trade_close)
+    engine = create_crt_engine(cfg, on_trade_close=on_trade_close)
 
     t_start = time.time()
     bars_processed = 0
@@ -228,7 +240,7 @@ def run_backtest(
     with open(summary_out, "w", newline="", encoding="utf-8") as sf:
         sw = csv.writer(sf)
         sw.writerow([
-            "Symbol", "Bars_Processed", "Trades", "Rejected_RR", "Win_Rate%",
+            "Symbol", "Bars_Processed", "Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Win_Rate%",
             "Gross_PnL", "Net_PnL", "Profit_Factor", "Expectancy_R",
             "Max_DD%", "Max_Breakeven_Fee_bps", "Peak_RSS_MB", "Elapsed_Sec",
         ])
@@ -237,6 +249,8 @@ def run_backtest(
             bars_processed,
             summary["Trades"],
             summary["Rejected_RR"],
+            summary.get("Rejected_C1_Range", 0),
+            summary.get("Rejected_HTF_Trend", 0),
             f"{summary['Win_Rate%']:.2f}",
             f"{summary['Gross_PnL']:.2f}",
             f"{summary['Net_PnL']:.2f}",
@@ -258,6 +272,8 @@ def run_backtest(
         table.add_row("Bars Processed", f"{bars_processed:,}")
         table.add_row("Trades", str(summary["Trades"]))
         table.add_row("Rejected R:R", str(summary["Rejected_RR"]))
+        table.add_row("Rejected C1 Range", str(summary.get("Rejected_C1_Range", 0)))
+        table.add_row("Rejected HTF Trend", str(summary.get("Rejected_HTF_Trend", 0)))
         table.add_row("Win Rate", f"{summary['Win_Rate%']:.2f}%")
         table.add_row("Gross PnL", f"${summary['Gross_PnL']:,.2f}")
         table.add_row("Net PnL", f"${summary['Net_PnL']:,.2f}")
@@ -298,11 +314,22 @@ def main() -> None:
         help="UTC session killzone filter for trade entries",
     )
     parser.add_argument(
-        "--entry-mode",
-        choices=["market", "retrace_50"],
-        default="market",
-        help="Trade entry execution mode after MSS confirmation",
+        "--crt-model",
+        choices=["v1_mss", "v2_3candle"],
+        default="v1_mss",
+        help="CRT engine model version",
     )
+    parser.add_argument(
+        "--entry-mode",
+        choices=["c3_open", "wick_oez", "ltf_mss", "market", "retrace_50"],
+        default="market",
+        help="Trade entry execution mode",
+    )
+    parser.add_argument("--ltf-swing-lookback", type=int, default=5)
+    parser.add_argument("--sl-buffer", type=float, default=0.0, help="Stop-loss tick buffer beyond sweep extreme")
+    parser.add_argument("--min-c1-range-bps", type=float, default=0.0)
+    parser.add_argument("--htf-trend-filter", action="store_true")
+    parser.add_argument("--htf-ema-period", type=int, default=120)
     parser.add_argument("--risk-usd", type=float, default=100.0, help="Risk per trade in USD")
     parser.add_argument("--initial-equity", type=float, default=10000.0, help="Initial account equity")
     parser.add_argument("--fee-bps", type=float, default=2.0, help="Trading fee bps per side")
@@ -333,7 +360,13 @@ def main() -> None:
         summary_out=args.summary_out,
         show_ui=True,
         session_filter=args.session_filter,
+        crt_model=args.crt_model,
         entry_mode=args.entry_mode,
+        sl_buffer=args.sl_buffer,
+        min_c1_range_bps=args.min_c1_range_bps,
+        htf_trend_filter=args.htf_trend_filter,
+        htf_ema_period=args.htf_ema_period,
+        ltf_swing_lookback=args.ltf_swing_lookback,
     )
 
 

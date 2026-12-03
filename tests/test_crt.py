@@ -96,7 +96,7 @@ def test_e2e_synthetic_multiday_parquet_and_csv_schemas(tmp_path):
         assert headers == expected_trade_headers
 
     expected_summary_headers = [
-        "Symbol", "Bars_Processed", "Trades", "Rejected_RR", "Win_Rate%",
+        "Symbol", "Bars_Processed", "Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Win_Rate%",
         "Gross_PnL", "Net_PnL", "Profit_Factor", "Expectancy_R",
         "Max_DD%", "Max_Breakeven_Fee_bps", "Peak_RSS_MB", "Elapsed_Sec",
     ]

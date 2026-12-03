@@ -31,17 +31,42 @@ class CRTConfig:
     slippage_bps_per_side: float = 0.5
     zero_friction: bool = False
     session_filter: str = "all"
+    crt_model: str = "v1_mss"
     entry_mode: str = "market"
+    min_c1_range_bps: float = 0.0
+    htf_trend_filter: bool = False
+    htf_ema_period: int = 120
+    ltf_swing_lookback: int = 5
 
     def __post_init__(self) -> None:
         if self.session_filter not in ("all", "ny", "london_ny"):
             raise ValueError(
                 f"Invalid session_filter: {self.session_filter!r}. Must be 'all', 'ny', or 'london_ny'."
             )
-        if self.entry_mode not in ("market", "retrace_50"):
+        if self.crt_model not in ("v1_mss", "v2_3candle"):
             raise ValueError(
-                f"Invalid entry_mode: {self.entry_mode!r}. Must be 'market' or 'retrace_50'."
+                f"Invalid crt_model: {self.crt_model!r}. Must be 'v1_mss' or 'v2_3candle'."
             )
+        if self.entry_mode not in ("market", "retrace_50", "c3_open", "wick_oez", "ltf_mss"):
+            raise ValueError(
+                f"Invalid entry_mode: {self.entry_mode!r}."
+            )
+        if self.crt_model == "v2_3candle" and self.entry_mode not in ("c3_open", "wick_oez", "ltf_mss"):
+            raise ValueError(
+                f"Invalid entry_mode {self.entry_mode!r} for crt_model='v2_3candle'. Must be 'c3_open', 'wick_oez', or 'ltf_mss'."
+            )
+        if self.crt_model == "v1_mss" and self.entry_mode not in ("market", "retrace_50"):
+            raise ValueError(
+                f"Invalid entry_mode {self.entry_mode!r} for crt_model='v1_mss'. Must be 'market' or 'retrace_50'."
+            )
+        if self.min_c1_range_bps < 0.0:
+            raise ValueError(
+                f"Invalid min_c1_range_bps: {self.min_c1_range_bps!r}. Must be >= 0.0."
+            )
+        if self.htf_ema_period <= 0:
+            raise ValueError("htf_ema_period must be > 0")
+        if self.ltf_swing_lookback < 2:
+            raise ValueError("ltf_swing_lookback must be >= 2")
         if self.zero_friction:
             self.fee_bps_per_side = 0.0
             self.slippage_bps_per_side = 0.0
@@ -94,18 +119,15 @@ class CausalFractalTracker:
         return confirmed_high, confirmed_low
 
 
-class StreamingCRTState:
+class _BaseStreamingCRTEngine:
+    """Shared zero-allocation trade lifecycle, M1 resolution, and accounting base."""
+
     __slots__ = (
         "cfg",
         "on_trade_close",
         "state",
-        "purge_extreme",
         "limit_price",
         "rejected_rr_count",
-        "fractal_tracker",
-        "_m5_atr",
-        "_atr_count",
-        "_prev_5m_close",
         "_pending_side",
         "_pending_sl",
         "_pending_tp1",
@@ -151,14 +173,8 @@ class StreamingCRTState:
         self.cfg = cfg
         self.on_trade_close = on_trade_close
         self.state = "IDLE"
-        self.purge_extreme: Optional[float] = None
         self.limit_price: float = 0.0
         self.rejected_rr_count: int = 0
-        self.fractal_tracker = CausalFractalTracker(cfg.fractal_bars)
-
-        self._m5_atr: float = 0.0
-        self._atr_count: int = 0
-        self._prev_5m_close: Optional[float] = None
 
         self._pending_side: Optional[str] = None
         self._pending_sl: float = 0.0
@@ -198,61 +214,14 @@ class StreamingCRTState:
         self._peak_equity: float = cfg.initial_equity
         self._max_dd_pct: float = 0.0
 
-    def step(
-        self,
-        m1_bar: Bar | AggregatorStepResult,
-        step_res: Optional[AggregatorStepResult | Bar] = None,
-    ) -> None:
-        if isinstance(m1_bar, AggregatorStepResult):
-            step_res, m1_bar = m1_bar, step_res
-        if step_res is None or m1_bar is None:
-            return
-
-        # 1. Reset non-IN_TRADE on new 4H bar
-        if step_res.new_4h_opened and self.state != "IN_TRADE":
-            self._clear_pending()
-
-        # 2. Intrabar M1 Resolution (while IN_TRADE) or Pending Entry / Limit Checks
-        if self.state == "IN_TRADE":
-            self._resolve_m1(m1_bar)
-        elif self.state == "PENDING_ENTRY" and step_res.new_5m_opened:
-            self._try_enter(m1_bar)
-            if self.state == "IN_TRADE":
-                self._resolve_m1(m1_bar)
-        elif self.state == "WAITING_LIMIT":
-            self._check_waiting_limit(m1_bar)
-
-        # 4. State A & B on closed 5m bar
-        if step_res.closed_5m is not None:
-            self._process_closed_5m(step_res.closed_5m, step_res.htf_levels)
-
-    update = step
-
     def _clear_pending(self) -> None:
         self.state = "IDLE"
-        self.purge_extreme = None
         self.limit_price = 0.0
         self._pending_side = None
         self._pending_sl = 0.0
         self._pending_tp1 = 0.0
         self._pending_tp2 = 0.0
         self._planned_rr = 0.0
-
-    def _effective_rr(
-        self, side: str, entry: float, sl_dist: float, tp1: float, tp2: float
-    ) -> float:
-        if side == "LONG":
-            rr1 = (tp1 - entry) / sl_dist
-            rr2 = (tp2 - entry) / sl_dist
-        else:
-            rr1 = (entry - tp1) / sl_dist
-            rr2 = (entry - tp2) / sl_dist
-
-        if self.cfg.tp_mode == "static_tp1":
-            return rr1
-        if self.cfg.tp_mode == "static_tp2":
-            return rr2
-        return 0.5 * rr1 + 0.5 * rr2
 
     def _open_trade(
         self,
@@ -296,69 +265,6 @@ class StreamingCRTState:
 
         self.state = "IN_TRADE"
         self._pending_side = None
-
-    def _try_enter(self, m1_bar: Bar) -> None:
-        entry = m1_bar.open
-        sl = self._pending_sl
-        tp1 = self._pending_tp1
-        tp2 = self._pending_tp2
-        side = self._pending_side
-        if side is None:
-            self._clear_pending()
-            return
-
-        sl_dist = (entry - sl) if side == "LONG" else (sl - entry)
-        if sl_dist <= 0:
-            self._clear_pending()
-            return
-
-        effective_rr = self._effective_rr(side, entry, sl_dist, tp1, tp2)
-        if effective_rr < self.cfg.min_rr:
-            self.rejected_rr_count += 1
-            self._clear_pending()
-            return
-
-        self._open_trade(side, entry, sl, tp1, tp2, sl_dist, effective_rr, m1_bar.ts_open)
-
-    def _check_waiting_limit(self, m1_bar: Bar) -> None:
-        side = self._pending_side
-        if side is None:
-            self._clear_pending()
-            return
-
-        sweep_ext = self.purge_extreme if self.purge_extreme is not None else self._pending_sl
-        if side == "SHORT":
-            if m1_bar.high >= sweep_ext:
-                self._clear_pending()
-                return
-            if m1_bar.high < self.limit_price:
-                return
-            sl_dist = self._pending_sl - self.limit_price
-        else:
-            if m1_bar.low <= sweep_ext:
-                self._clear_pending()
-                return
-            if m1_bar.low > self.limit_price:
-                return
-            sl_dist = self.limit_price - self._pending_sl
-
-        if sl_dist <= 0.0:
-            self._clear_pending()
-            return
-
-        effective_rr = self._effective_rr(
-            side, self.limit_price, sl_dist, self._pending_tp1, self._pending_tp2
-        )
-        self._open_trade(
-            side,
-            self.limit_price,
-            self._pending_sl,
-            self._pending_tp1,
-            self._pending_tp2,
-            sl_dist,
-            effective_rr,
-            m1_bar.ts_open,
-        )
 
     def _resolve_m1(self, m1_bar: Bar) -> None:
         if self._just_hit_tp1:
@@ -464,7 +370,6 @@ class StreamingCRTState:
 
         self.state = "IDLE"
         self._side = None
-        self.purge_extreme = None
         self.limit_price = 0.0
 
     def _in_session(self, ts_sec: int) -> bool:
@@ -477,6 +382,189 @@ class StreamingCRTState:
         if sf == "london_ny":
             return (420 <= utc_min < 600) or (810 <= utc_min < 990)
         return False
+
+    def summary(self) -> SummaryDict:
+        win_rate = (
+            (self._wins_count / self._trades_count * 100.0)
+            if self._trades_count > 0
+            else 0.0
+        )
+        if self._gross_loss > 0:
+            profit_factor = self._gross_profit / self._gross_loss
+        elif self._gross_profit > 0:
+            profit_factor = float("inf")
+        else:
+            profit_factor = 0.0
+        expectancy_r = (
+            (self._total_r / self._trades_count)
+            if self._trades_count > 0
+            else 0.0
+        )
+        be_fee_bps = (
+            (self._gross_pnl / self._total_roundtrip_notional * 10000.0)
+            if self._total_roundtrip_notional > 0
+            else 0.0
+        )
+        return SummaryDict(
+            {
+                "Trades": self._trades_count,
+                "Rejected_RR": self.rejected_rr_count,
+                "Rejected_C1_Range": 0,
+                "Rejected_HTF_Trend": 0,
+                "Win_Rate%": win_rate,
+                "Gross_PnL": self._gross_pnl,
+                "Net_PnL": self._net_pnl,
+                "Profit_Factor": profit_factor,
+                "Expectancy_R": expectancy_r,
+                "Max_DD%": self._max_dd_pct,
+                "Max_Breakeven_Fee_bps": be_fee_bps,
+            }
+        )
+
+
+class StreamingCRTState(_BaseStreamingCRTEngine):
+    """V1 CRT Engine: 4H sweep + 5m MSS displacement."""
+
+    __slots__ = (
+        "purge_extreme",
+        "fractal_tracker",
+        "_m5_atr",
+        "_atr_count",
+        "_prev_5m_close",
+    )
+
+    def __init__(
+        self,
+        cfg: CRTConfig,
+        on_trade_close: Optional[Callable[[ClosedTradeRecord], None]] = None,
+    ) -> None:
+        super().__init__(cfg, on_trade_close=on_trade_close)
+        self.purge_extreme: Optional[float] = None
+        self.fractal_tracker = CausalFractalTracker(cfg.fractal_bars)
+        self._m5_atr: float = 0.0
+        self._atr_count: int = 0
+        self._prev_5m_close: Optional[float] = None
+
+    def summary(self) -> SummaryDict:
+        res = super().summary()
+        res["Rejected_C1_Range"] = 0
+        res["Rejected_HTF_Trend"] = 0
+        return res
+
+    def _clear_pending(self) -> None:
+        super()._clear_pending()
+        self.purge_extreme = None
+
+    def _close_portion(self, exit_price: float, close_qty: float, reason: str, exit_ts: int) -> None:
+        super()._close_portion(exit_price, close_qty, reason, exit_ts)
+        self.purge_extreme = None
+
+    def step(
+        self,
+        m1_bar: Bar | AggregatorStepResult,
+        step_res: Optional[AggregatorStepResult | Bar] = None,
+    ) -> None:
+        if isinstance(m1_bar, AggregatorStepResult):
+            step_res, m1_bar = m1_bar, step_res
+        if step_res is None or m1_bar is None:
+            return
+
+        if step_res.new_4h_opened and self.state != "IN_TRADE":
+            self._clear_pending()
+
+        if self.state == "IN_TRADE":
+            self._resolve_m1(m1_bar)
+        elif self.state == "PENDING_ENTRY" and step_res.new_5m_opened:
+            self._try_enter(m1_bar)
+            if self.state == "IN_TRADE":
+                self._resolve_m1(m1_bar)
+        elif self.state == "WAITING_LIMIT":
+            self._check_waiting_limit(m1_bar)
+
+        if step_res.closed_5m is not None:
+            self._process_closed_5m(step_res.closed_5m, step_res.htf_levels)
+
+    update = step
+    on_bar = step
+
+    def _effective_rr(
+        self, side: str, entry: float, sl_dist: float, tp1: float, tp2: float
+    ) -> float:
+        if side == "LONG":
+            rr1 = (tp1 - entry) / sl_dist
+            rr2 = (tp2 - entry) / sl_dist
+        else:
+            rr1 = (entry - tp1) / sl_dist
+            rr2 = (entry - tp2) / sl_dist
+
+        if self.cfg.tp_mode == "static_tp1":
+            return rr1
+        if self.cfg.tp_mode == "static_tp2":
+            return rr2
+        return 0.5 * rr1 + 0.5 * rr2
+
+    def _try_enter(self, m1_bar: Bar) -> None:
+        entry = m1_bar.open
+        sl = self._pending_sl
+        tp1 = self._pending_tp1
+        tp2 = self._pending_tp2
+        side = self._pending_side
+        if side is None:
+            self._clear_pending()
+            return
+
+        sl_dist = (entry - sl) if side == "LONG" else (sl - entry)
+        if sl_dist <= 0:
+            self._clear_pending()
+            return
+
+        effective_rr = self._effective_rr(side, entry, sl_dist, tp1, tp2)
+        if effective_rr < self.cfg.min_rr:
+            self.rejected_rr_count += 1
+            self._clear_pending()
+            return
+
+        self._open_trade(side, entry, sl, tp1, tp2, sl_dist, effective_rr, m1_bar.ts_open)
+
+    def _check_waiting_limit(self, m1_bar: Bar) -> None:
+        side = self._pending_side
+        if side is None:
+            self._clear_pending()
+            return
+
+        sweep_ext = self.purge_extreme if self.purge_extreme is not None else self._pending_sl
+        if side == "SHORT":
+            if m1_bar.high >= sweep_ext:
+                self._clear_pending()
+                return
+            if m1_bar.high < self.limit_price:
+                return
+            sl_dist = self._pending_sl - self.limit_price
+        else:
+            if m1_bar.low <= sweep_ext:
+                self._clear_pending()
+                return
+            if m1_bar.low > self.limit_price:
+                return
+            sl_dist = self.limit_price - self._pending_sl
+
+        if sl_dist <= 0.0:
+            self._clear_pending()
+            return
+
+        effective_rr = self._effective_rr(
+            side, self.limit_price, sl_dist, self._pending_tp1, self._pending_tp2
+        )
+        self._open_trade(
+            side,
+            self.limit_price,
+            self._pending_sl,
+            self._pending_tp1,
+            self._pending_tp2,
+            sl_dist,
+            effective_rr,
+            m1_bar.ts_open,
+        )
 
     def _confirm_mss(
         self, side: str, m5: Bar, p4h_h: float, p4h_l: float, p4h_eq: float
@@ -631,38 +719,360 @@ class StreamingCRTState:
             ):
                 self._confirm_mss("LONG", m5, p4h_h, p4h_l, p4h_eq)
 
+
+class CRT3CandleEngine(_BaseStreamingCRTEngine):
+    """V2 Pure 3-Candle CRT Engine with causal C1/C2/C3 state machine."""
+
+    __slots__ = (
+        "_c1",
+        "_c2",
+        "_pair_ready",
+        "min_c1_range_bps",
+        "rejected_c1_range_count",
+        "htf_trend_filter",
+        "htf_ema_period",
+        "htf_ema_val",
+        "rejected_htf_trend_count",
+        "ema_k",
+        "ltf_swing_lookback",
+        "_ltf_highs",
+        "_ltf_lows",
+        "_ltf_idx",
+        "_ltf_count",
+        "_ltf_c2_extreme",
+        "_ltf_swing_high",
+        "_ltf_swing_low",
+    )
+
+    def __init__(
+        self,
+        cfg: CRTConfig,
+        on_trade_close: Optional[Callable[[ClosedTradeRecord], None]] = None,
+        min_c1_range_bps: Optional[float] = None,
+    ) -> None:
+        super().__init__(cfg, on_trade_close=on_trade_close)
+        self._c1: Optional[Bar] = None
+        self._c2: Optional[Bar] = None
+        self._pair_ready: bool = False
+        resolved_min_c1 = float(
+            cfg.min_c1_range_bps if min_c1_range_bps is None else min_c1_range_bps
+        )
+        if resolved_min_c1 < 0.0:
+            raise ValueError(
+                f"Invalid min_c1_range_bps: {resolved_min_c1!r}. Must be >= 0.0."
+            )
+        self.min_c1_range_bps: float = resolved_min_c1
+        self.rejected_c1_range_count: int = 0
+        self.htf_trend_filter: bool = cfg.htf_trend_filter
+        self.htf_ema_period: int = cfg.htf_ema_period
+        self.ema_k: float = 2.0 / (self.htf_ema_period + 1.0)
+        self.htf_ema_val: float = 0.0
+        self.rejected_htf_trend_count: int = 0
+        self.ltf_swing_lookback: int = cfg.ltf_swing_lookback
+        self._ltf_highs: list[float] = [0.0] * self.ltf_swing_lookback
+        self._ltf_lows: list[float] = [0.0] * self.ltf_swing_lookback
+        self._ltf_idx: int = 0
+        self._ltf_count: int = 0
+        self._ltf_c2_extreme: float = 0.0
+        self._ltf_swing_high: float = 0.0
+        self._ltf_swing_low: float = 0.0
+
+    def _clear_pending(self) -> None:
+        super()._clear_pending()
+        self._ltf_idx = 0
+        self._ltf_count = 0
+        self._ltf_c2_extreme = 0.0
+        self._ltf_swing_high = 0.0
+        self._ltf_swing_low = 0.0
+
+    def _close_portion(self, exit_price: float, close_qty: float, reason: str, exit_ts: int) -> None:
+        super()._close_portion(exit_price, close_qty, reason, exit_ts)
+        self._ltf_idx = 0
+        self._ltf_count = 0
+        self._ltf_c2_extreme = 0.0
+        self._ltf_swing_high = 0.0
+        self._ltf_swing_low = 0.0
+
     def summary(self) -> SummaryDict:
-        win_rate = (
-            (self._wins_count / self._trades_count * 100.0)
-            if self._trades_count > 0
-            else 0.0
-        )
-        if self._gross_loss > 0:
-            profit_factor = self._gross_profit / self._gross_loss
-        elif self._gross_profit > 0:
-            profit_factor = float("inf")
+        res = super().summary()
+        res["Rejected_C1_Range"] = self.rejected_c1_range_count
+        res["Rejected_HTF_Trend"] = self.rejected_htf_trend_count
+        return res
+
+    def step(
+        self,
+        m1_bar: Bar | AggregatorStepResult,
+        step_res: Optional[AggregatorStepResult | Bar] = None,
+    ) -> None:
+        if isinstance(m1_bar, AggregatorStepResult):
+            step_res, m1_bar = m1_bar, step_res
+        if step_res is None or m1_bar is None:
+            return
+
+        if step_res.closed_4h is not None:
+            self._c1, self._c2 = self._c2, step_res.closed_4h
+            self._pair_ready = self._c1 is not None and self._c2 is not None
+
+        if step_res.new_4h_opened:
+            if step_res.closed_4h is not None:
+                c_close = step_res.closed_4h.close
+                if self.htf_ema_val == 0.0:
+                    self.htf_ema_val = c_close
+                else:
+                    self.htf_ema_val = (c_close * self.ema_k) + (
+                        self.htf_ema_val * (1.0 - self.ema_k)
+                    )
+            if self.state in ("WAITING_LIMIT", "WAITING_LTF_MSS", "PENDING_LTF_OPEN"):
+                self._clear_pending()
+            if self._pair_ready:
+                self._pair_ready = False
+                if self.state != "IN_TRADE":
+                    self._evaluate_c1_c2(m1_bar)
+                    if self.state == "IN_TRADE":
+                        self._resolve_m1(m1_bar)
+                        return
+                    if self.state == "WAITING_LIMIT":
+                        self._check_waiting_limit(m1_bar)
+                        return
+
+        if self.state == "IN_TRADE":
+            self._resolve_m1(m1_bar)
+        elif self.state == "WAITING_LIMIT":
+            self._check_waiting_limit(m1_bar)
+        elif self.state == "WAITING_LTF_MSS":
+            self._process_waiting_ltf_mss(m1_bar)
+        elif self.state == "PENDING_LTF_OPEN":
+            self._process_pending_ltf_open(m1_bar)
+
+    update = step
+    on_bar = step
+
+    def _evaluate_c1_c2(self, m1_bar: Bar) -> None:
+        c1 = self._c1
+        c2 = self._c2
+        if c1 is None or c2 is None:
+            return
+
+        if c1.open <= 0.0 or c1.high < c1.low:
+            self.rejected_c1_range_count += 1
+            return
+        c1_range_bps = ((c1.high - c1.low) / c1.open) * 10000.0
+        if c1_range_bps < self.min_c1_range_bps:
+            self.rejected_c1_range_count += 1
+            return
+
+        c1_high = c1.high
+        c1_low = c1.low
+        if c1_high <= c1_low:
+            return
+        c1_eq = (c1_high + c1_low) * 0.5
+
+        swept_high = c2.high > c1_high
+        swept_low = c2.low < c1_low
+        closed_inside = c1_low < c2.close < c1_high
+
+        if not closed_inside or (swept_high and swept_low) or (not swept_high and not swept_low):
+            return
+
+        if self.cfg.session_filter != "all" and not self._in_session(m1_bar.ts_open):
+            return
+
+        if self.htf_trend_filter and self.htf_ema_val > 0.0:
+            if (swept_high and c2.close >= self.htf_ema_val) or (
+                swept_low and c2.close <= self.htf_ema_val
+            ):
+                self.rejected_htf_trend_count += 1
+                return
+
+        if self.cfg.entry_mode == "ltf_mss":
+            self._ltf_idx = 0
+            self._ltf_count = 0
+            self._ltf_swing_high = 0.0
+            self._ltf_swing_low = 0.0
+            if swept_low:
+                self._pending_side = "LONG"
+                self._ltf_c2_extreme = c2.low
+                self._pending_tp2 = c1_high
+            else:
+                self._pending_side = "SHORT"
+                self._ltf_c2_extreme = c2.high
+                self._pending_tp2 = c1_low
+            self._pending_tp1 = c1_eq
+            self._pending_sl = 0.0
+            self._planned_rr = 0.0
+            self.limit_price = 0.0
+            self.state = "WAITING_LTF_MSS"
+            return
+
+        if swept_high:
+            side = "SHORT"
+            sl = c2.high + self.cfg.sl_buffer_pts
+            tp1 = c1_eq
+            tp2 = c1_low
+            oez = c2.high - (c2.high - c1_high) * 0.5
         else:
-            profit_factor = 0.0
-        expectancy_r = (
-            (self._total_r / self._trades_count)
-            if self._trades_count > 0
-            else 0.0
+            side = "LONG"
+            sl = c2.low - self.cfg.sl_buffer_pts
+            tp1 = c1_eq
+            tp2 = c1_high
+            oez = c2.low + (c1_low - c2.low) * 0.5
+
+        entry_ref = m1_bar.open if self.cfg.entry_mode == "c3_open" else oez
+        sl_dist = abs(entry_ref - sl)
+        if sl_dist <= 0.0:
+            return
+
+        geom_ok = (sl < entry_ref < tp1 < tp2) if side == "LONG" else (sl > entry_ref > tp1 > tp2)
+        if not geom_ok:
+            if (side == "LONG" and entry_ref >= tp1) or (side == "SHORT" and entry_ref <= tp1):
+                self.rejected_rr_count += 1
+            return
+
+        rr_tp1 = abs(tp1 - entry_ref) / sl_dist
+        if rr_tp1 < self.cfg.min_rr:
+            self.rejected_rr_count += 1
+            return
+
+        if self.cfg.entry_mode == "c3_open":
+            self._open_trade(side, entry_ref, sl, tp1, tp2, sl_dist, rr_tp1, m1_bar.ts_open)
+            return
+
+        self.limit_price = oez
+        self._pending_side = side
+        self._pending_sl = sl
+        self._pending_tp1 = tp1
+        self._pending_tp2 = tp2
+        self._planned_rr = rr_tp1
+        self.state = "WAITING_LIMIT"
+
+    def _process_waiting_ltf_mss(self, m1_bar: Bar) -> None:
+        side = self._pending_side
+        if side is None:
+            self._clear_pending()
+            return
+
+        m1_high = m1_bar.high
+        m1_low = m1_bar.low
+        m1_close = m1_bar.close
+
+        # 1. Pessimistic C2 Invalidation FIRST (before MSS check)
+        if side == "LONG":
+            if m1_low <= self._ltf_c2_extreme:
+                self._clear_pending()
+                return
+        else:
+            if m1_high >= self._ltf_c2_extreme:
+                self._clear_pending()
+                return
+
+        # 2. Causal MSS Check BEFORE pushing current bar into ring buffer
+        if self._ltf_count >= self.ltf_swing_lookback:
+            sw_high = max(self._ltf_highs)
+            sw_low = min(self._ltf_lows)
+            self._ltf_swing_high = sw_high
+            self._ltf_swing_low = sw_low
+            if side == "LONG" and m1_close > sw_high:
+                self._pending_sl = sw_low - self.cfg.sl_buffer_pts
+                self.state = "PENDING_LTF_OPEN"
+                return
+            if side == "SHORT" and m1_close < sw_low:
+                self._pending_sl = sw_high + self.cfg.sl_buffer_pts
+                self.state = "PENDING_LTF_OPEN"
+                return
+
+        # 3. In-Place Ring Buffer Update
+        self._ltf_highs[self._ltf_idx] = m1_high
+        self._ltf_lows[self._ltf_idx] = m1_low
+        self._ltf_idx = (self._ltf_idx + 1) % self.ltf_swing_lookback
+        if self._ltf_count < self.ltf_swing_lookback:
+            self._ltf_count += 1
+
+    def _process_pending_ltf_open(self, m1_bar: Bar) -> None:
+        side = self._pending_side
+        if side is None:
+            self._clear_pending()
+            return
+
+        entry = m1_bar.open
+        sl = self._pending_sl
+        tp1 = self._pending_tp1
+        tp2 = self._pending_tp2
+
+        # 1. Pessimistic Open Invalidation BEFORE Fill
+        if side == "LONG":
+            if entry <= sl or entry <= self._ltf_c2_extreme:
+                self._clear_pending()
+                return
+        else:
+            if entry >= sl or entry >= self._ltf_c2_extreme:
+                self._clear_pending()
+                return
+
+        # 2. Geometry & Hard TP1 R:R Gate
+        sl_dist = abs(entry - sl)
+        if sl_dist <= 0.0:
+            self._clear_pending()
+            return
+
+        geom_ok = (sl < entry < tp1 < tp2) if side == "LONG" else (sl > entry > tp1 > tp2)
+        if not geom_ok:
+            self._clear_pending()
+            return
+
+        rr_tp1 = abs(tp1 - entry) / sl_dist
+        if rr_tp1 < self.cfg.min_rr:
+            self.rejected_rr_count += 1
+            self._clear_pending()
+            return
+
+        # 3. Fill & Pessimistic Fill-Bar SL Check (never credit TP on fill bar)
+        self._open_trade(side, entry, sl, tp1, tp2, sl_dist, rr_tp1, m1_bar.ts_open)
+        sl_hit = (m1_bar.low <= self._active_sl) if side == "LONG" else (m1_bar.high >= self._active_sl)
+        if sl_hit:
+            self._close_portion(self._active_sl, self._remaining_qty, "SL", m1_bar.ts_open)
+
+    def _check_waiting_limit(self, m1_bar: Bar) -> None:
+        side = self._pending_side
+        if side is None:
+            self._clear_pending()
+            return
+
+        # 1. Cancel on SL breach BEFORE limit fill check (pessimistic)
+        if side == "SHORT":
+            if m1_bar.high >= self._pending_sl:
+                self._clear_pending()
+                return
+            if m1_bar.high < self.limit_price:
+                return
+        else:
+            if m1_bar.low <= self._pending_sl:
+                self._clear_pending()
+                return
+            if m1_bar.low > self.limit_price:
+                return
+
+        # 2. Fill at exact OEZ price; never credit TP on the fill bar itself
+        sl_dist = abs(self.limit_price - self._pending_sl)
+        if sl_dist <= 0.0:
+            self._clear_pending()
+            return
+
+        self._open_trade(
+            side,
+            self.limit_price,
+            self._pending_sl,
+            self._pending_tp1,
+            self._pending_tp2,
+            sl_dist,
+            self._planned_rr,
+            m1_bar.ts_open,
         )
-        be_fee_bps = (
-            (self._gross_pnl / self._total_roundtrip_notional * 10000.0)
-            if self._total_roundtrip_notional > 0
-            else 0.0
-        )
-        return SummaryDict(
-            {
-                "Trades": self._trades_count,
-                "Rejected_RR": self.rejected_rr_count,
-                "Win_Rate%": win_rate,
-                "Gross_PnL": self._gross_pnl,
-                "Net_PnL": self._net_pnl,
-                "Profit_Factor": profit_factor,
-                "Expectancy_R": expectancy_r,
-                "Max_DD%": self._max_dd_pct,
-                "Max_Breakeven_Fee_bps": be_fee_bps,
-            }
-        )
+
+
+def create_crt_engine(
+    cfg: CRTConfig,
+    on_trade_close: Optional[Callable[[ClosedTradeRecord], None]] = None,
+) -> _BaseStreamingCRTEngine:
+    if cfg.crt_model == "v2_3candle":
+        return CRT3CandleEngine(cfg, on_trade_close=on_trade_close)
+    return StreamingCRTState(cfg, on_trade_close=on_trade_close)
