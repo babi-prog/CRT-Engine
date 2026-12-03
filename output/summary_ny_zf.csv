@@ -1,0 +1,2 @@
+Symbol,Bars_Processed,Trades,Rejected_RR,Win_Rate%,Gross_PnL,Net_PnL,Profit_Factor,Expectancy_R,Max_DD%,Max_Breakeven_Fee_bps,Peak_RSS_MB,Elapsed_Sec
+NAS100,2553067,25,855,28.00,297.48,297.48,1.17,0.12,9.23,0.46,92.22,12.63

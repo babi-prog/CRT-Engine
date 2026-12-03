@@ -1,0 +1,886 @@
+import subprocess
+import sys
+from pathlib import Path
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from core.aggregator import AggregatorStepResult, Bar
+from core.engine import CRT3CandleEngine, CRTConfig, StreamingCRTState, create_crt_engine
+
+
+def _feed_c1_c2(
+    engine: CRT3CandleEngine,
+    c1: Bar,
+    c2: Bar,
+    c3_open_m1: Bar,
+) -> None:
+    engine.step(Bar(c1.ts_open, c1.open, c1.open, c1.open, c1.open, 1.0), AggregatorStepResult(new_4h_opened=True))
+    engine.step(Bar(c2.ts_open, c2.open, c2.open, c2.open, c2.open, 1.0), AggregatorStepResult(closed_4h=c1, new_4h_opened=True))
+    engine.step(c3_open_m1, AggregatorStepResult(closed_4h=c2, new_4h_opened=True))
+
+
+def test_c2_outside_close_invalidation():
+    # Bearish sweep closing at/above C1 high -> no trade
+    cfg = CRTConfig(crt_model="v2_3candle", entry_mode="c3_open", min_rr=1.0, zero_friction=True)
+    eng = CRT3CandleEngine(cfg)
+    c1 = Bar(0, 100.0, 110.0, 90.0, 105.0, 10.0)
+    c2_outside = Bar(14400, 105.0, 115.0, 104.0, 110.0, 10.0)
+    c3_m1 = Bar(28800, 110.0, 111.0, 109.0, 110.0, 1.0)
+    _feed_c1_c2(eng, c1, c2_outside, c3_m1)
+    assert eng.state == "IDLE"
+    assert eng.summary()["Trades"] == 0
+
+    # Bullish sweep closing below C1 low -> no trade
+    eng2 = CRT3CandleEngine(cfg)
+    c2_bull_outside = Bar(14400, 95.0, 96.0, 85.0, 89.5, 10.0)
+    _feed_c1_c2(eng2, c1, c2_bull_outside, Bar(28800, 89.5, 90.0, 89.0, 89.5, 1.0))
+    assert eng2.state == "IDLE"
+    assert eng2.summary()["Trades"] == 0
+
+
+def test_outer_bar_whipsaw_invalidation():
+    cfg = CRTConfig(crt_model="v2_3candle", entry_mode="c3_open", min_rr=1.0, zero_friction=True)
+    eng = CRT3CandleEngine(cfg)
+    c1 = Bar(0, 100.0, 110.0, 90.0, 105.0, 10.0)
+    c2_whipsaw = Bar(14400, 100.0, 115.0, 85.0, 102.0, 10.0)
+    c3_m1 = Bar(28800, 102.0, 103.0, 101.0, 102.0, 1.0)
+    _feed_c1_c2(eng, c1, c2_whipsaw, c3_m1)
+    assert eng.state == "IDLE"
+    assert eng.summary()["Trades"] == 0
+
+
+def test_oez_math_and_buffer_bull_and_bear():
+    # Bullish OEZ: C2_low + (C1_low - C2_low) * 0.5
+    # C1: [100, 200], C1_eq = 150. C2: low=80, close=110 (inside). OEZ = 80 + (100 - 80) * 0.5 = 90.0
+    closed_bull = []
+    cfg_bull = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="wick_oez",
+        sl_buffer_pts=2.0,
+        min_rr=1.0,
+        tp_mode="static_tp1",
+        zero_friction=True,
+    )
+    eng_bull = CRT3CandleEngine(cfg_bull, on_trade_close=closed_bull.append)
+    c1 = Bar(0, 120.0, 200.0, 100.0, 180.0, 10.0)
+    c2_bull = Bar(14400, 120.0, 125.0, 80.0, 110.0, 10.0)
+    _feed_c1_c2(eng_bull, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
+    assert eng_bull.state == "WAITING_LIMIT"
+    assert eng_bull.limit_price == pytest.approx(90.0)
+
+    # Touch OEZ=90.0 and TP1=150.0 on same fill bar -> must NOT credit TP on fill bar
+    eng_bull.step(Bar(28860, 105.0, 160.0, 89.0, 155.0, 1.0), AggregatorStepResult())
+    assert eng_bull.state == "IN_TRADE"
+    assert eng_bull._entry_price == pytest.approx(90.0)
+    assert eng_bull._sl == pytest.approx(78.0)
+    assert len(closed_bull) == 0
+
+    # Next bar hits TP1=150.0
+    eng_bull.step(Bar(28920, 145.0, 151.0, 144.0, 150.0, 1.0), AggregatorStepResult())
+    assert eng_bull.state == "IDLE"
+    assert len(closed_bull) == 1
+    assert closed_bull[0].exit_reason == "TP1"
+
+    # Bearish OEZ: C2_high - (C2_high - C1_high) * 0.5
+    # C1: [100, 200], C1_eq = 150. C2: high=220, close=190 (inside). OEZ = 220 - (220 - 200) * 0.5 = 210.0
+    cfg_bear = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="wick_oez",
+        sl_buffer_pts=1.0,
+        min_rr=1.0,
+        tp_mode="static_tp1",
+        zero_friction=True,
+    )
+    eng_bear = CRT3CandleEngine(cfg_bear)
+    c2_bear = Bar(14400, 185.0, 220.0, 180.0, 190.0, 10.0)
+    _feed_c1_c2(eng_bear, c1, c2_bear, Bar(28800, 190.0, 192.0, 188.0, 190.0, 1.0))
+    assert eng_bear.state == "WAITING_LIMIT"
+    assert eng_bear.limit_price == pytest.approx(210.0)
+    eng_bear.step(Bar(28860, 195.0, 211.0, 194.0, 208.0, 1.0), AggregatorStepResult())
+    assert eng_bear.state == "IN_TRADE"
+    assert eng_bear._entry_price == pytest.approx(210.0)
+    assert eng_bear._sl == pytest.approx(221.0)
+
+
+def test_c3_open_fill_tp_and_sl_first_conflict():
+    closed = []
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        min_rr=1.0,
+        tp_mode="partial_50_be",
+        zero_friction=True,
+    )
+    eng = CRT3CandleEngine(cfg, on_trade_close=closed.append)
+    # C1: [100, 200], C1_eq = 150. C2: high=210, close=190. SL=210, Entry=190 (dist=20, TP1=150 -> RR=2.0)
+    c1 = Bar(0, 120.0, 200.0, 100.0, 180.0, 10.0)
+    c2 = Bar(14400, 185.0, 210.0, 180.0, 190.0, 10.0)
+    _feed_c1_c2(eng, c1, c2, Bar(28800, 190.0, 192.0, 185.0, 187.0, 1.0))
+    assert eng.state == "IN_TRADE"
+    assert eng._entry_price == pytest.approx(190.0)
+
+    # Pessimistic SL-first conflict: M1 bar touches both SL=210 and TP1=150 -> SL wins
+    eng.step(Bar(28860, 190.0, 212.0, 140.0, 160.0, 1.0), AggregatorStepResult())
+    assert eng.state == "IDLE"
+    assert len(closed) == 1
+    assert closed[0].exit_reason == "SL"
+
+    # Non-conflicting path hits TP1 then TP2
+    closed2 = []
+    eng2 = CRT3CandleEngine(cfg, on_trade_close=closed2.append)
+    _feed_c1_c2(eng2, c1, c2, Bar(28800, 190.0, 192.0, 185.0, 187.0, 1.0))
+    eng2.step(Bar(28860, 187.0, 188.0, 149.0, 151.0, 1.0), AggregatorStepResult())
+    assert eng2._tp1_taken is True
+    assert eng2._active_sl == pytest.approx(190.0)
+    eng2.step(Bar(28920, 151.0, 152.0, 99.0, 101.0, 1.0), AggregatorStepResult())
+    assert eng2.state == "IDLE"
+    assert closed2[0].exit_reason == "TP2"
+
+
+def test_wick_oez_expiry_and_sl_cancel():
+    cfg = CRTConfig(crt_model="v2_3candle", entry_mode="wick_oez", min_rr=1.0, zero_friction=True)
+    c1 = Bar(0, 120.0, 200.0, 100.0, 180.0, 10.0)
+    c2 = Bar(14400, 120.0, 125.0, 80.0, 110.0, 10.0)
+
+    # 1. Expiration on new 4H bar
+    eng_exp = CRT3CandleEngine(cfg)
+    _feed_c1_c2(eng_exp, c1, c2, Bar(28800, 110.0, 115.0, 105.0, 112.0, 1.0))
+    assert eng_exp.state == "WAITING_LIMIT"
+    c3_neutral = Bar(28800, 110.0, 120.0, 105.0, 115.0, 10.0)
+    eng_exp.step(Bar(43200, 115.0, 116.0, 114.0, 115.0, 1.0), AggregatorStepResult(closed_4h=c3_neutral, new_4h_opened=True))
+    assert eng_exp.state == "IDLE"
+    assert eng_exp.summary()["Trades"] == 0
+
+    # 2. Cancel when SL breached before/during limit touch
+    eng_sl = CRT3CandleEngine(cfg)
+    _feed_c1_c2(eng_sl, c1, c2, Bar(28800, 110.0, 115.0, 105.0, 112.0, 1.0))
+    assert eng_sl.state == "WAITING_LIMIT"
+    eng_sl.step(Bar(28860, 105.0, 106.0, 79.0, 95.0, 1.0), AggregatorStepResult())
+    assert eng_sl.state == "IDLE"
+    assert eng_sl.summary()["Trades"] == 0
+
+
+def test_tp1_rr_gate_rejects_even_if_tp2_meets_min_rr():
+    # C1: [100, 200], C1_eq = 150. C2: low=80, close=120.
+    # For c3_open at 140: SL=80 (dist=60). TP1=150 -> rr_tp1 = 10/60 = 0.167 < 1.0; TP2=200 -> rr_tp2 = 60/60 = 1.0.
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        min_rr=1.0,
+        tp_mode="static_tp2",
+        zero_friction=True,
+    )
+    eng = CRT3CandleEngine(cfg)
+    c1 = Bar(0, 120.0, 200.0, 100.0, 180.0, 10.0)
+    c2 = Bar(14400, 120.0, 145.0, 80.0, 120.0, 10.0)
+    _feed_c1_c2(eng, c1, c2, Bar(28800, 140.0, 141.0, 139.0, 140.0, 1.0))
+    assert eng.state == "IDLE"
+    assert eng.rejected_rr_count == 1
+    assert eng.summary()["Trades"] == 0
+
+
+def test_cli_smoke_v2_and_config_validation():
+    with pytest.raises(ValueError):
+        CRTConfig(crt_model="v1_mss", entry_mode="wick_oez")
+    with pytest.raises(ValueError):
+        CRTConfig(crt_model="v2_3candle", entry_mode="market")
+
+    eng = create_crt_engine(CRTConfig(crt_model="v2_3candle", entry_mode="wick_oez"))
+    assert isinstance(eng, CRT3CandleEngine)
+
+    cli_path = str(Path(__file__).resolve().parent.parent / "backtest.py")
+    res = subprocess.run([sys.executable, cli_path, "--help"], capture_output=True, text=True)
+    assert res.returncode == 0
+    assert "--crt-model" in res.stdout
+    assert "--entry-mode" in res.stdout
+    assert "v2_3candle" in res.stdout
+    assert "wick_oez" in res.stdout
+    assert "c3_open" in res.stdout
+
+
+def test_narrow_c1_rejection_and_rolling_shift():
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        min_c1_range_bps=30.0,
+        min_rr=1.0,
+        zero_friction=True,
+    )
+    eng = CRT3CandleEngine(cfg)
+    # C1 range = (10010 - 9995) / 10000 * 10000 = 15.0 bps (< 30.0 bps)
+    c1_narrow = Bar(0, 10000.0, 10010.0, 9995.0, 10005.0, 10.0)
+    # C2 sweeps C1 high, closes inside C1, and has >= 30 bps range (50 bps)
+    c2_valid = Bar(14400, 10005.0, 10050.0, 10000.0, 10005.0, 10.0)
+    c3_open_m1 = Bar(28800, 10005.0, 10006.0, 10004.0, 10005.0, 1.0)
+    _feed_c1_c2(eng, c1_narrow, c2_valid, c3_open_m1)
+    assert eng.state == "IDLE"
+    assert eng.summary()["Trades"] == 0
+    assert eng.summary()["Rejected_C1_Range"] == 1
+
+    # Verify rolling _c1/_c2 shift was preserved: c2_valid becomes next C1
+    c3_sweep = Bar(28800, 10005.0, 10052.0, 10020.0, 10045.0, 10.0)
+    c4_open_m1 = Bar(43200, 10045.0, 10046.0, 10044.0, 10045.0, 1.0)
+    eng.step(c4_open_m1, AggregatorStepResult(closed_4h=c3_sweep, new_4h_opened=True))
+    assert eng.state == "IN_TRADE"
+    assert eng._entry_price == pytest.approx(10045.0)
+    assert eng.summary()["Rejected_C1_Range"] == 1
+
+
+def test_c1_exact_boundary_pass():
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        min_c1_range_bps=30.0,
+        min_rr=1.0,
+        zero_friction=True,
+    )
+    closed = []
+    eng = CRT3CandleEngine(cfg, on_trade_close=closed.append)
+    # Exact 30.0 bps C1: ((10020.0 - 9990.0) / 10000.0) * 10000.0 == 30.0
+    c1_exact = Bar(0, 10000.0, 10020.0, 9990.0, 10010.0, 10.0)
+    assert ((c1_exact.high - c1_exact.low) / c1_exact.open) * 10000.0 == 30.0
+    c2_sweep = Bar(14400, 10010.0, 10022.0, 10000.0, 10016.0, 10.0)
+    c3_open_m1 = Bar(28800, 10016.0, 10017.0, 10015.0, 10016.0, 1.0)
+    _feed_c1_c2(eng, c1_exact, c2_sweep, c3_open_m1)
+
+    assert eng.rejected_c1_range_count == 0
+    assert eng.state == "IN_TRADE"
+    assert eng._entry_price == pytest.approx(10016.0)
+
+    # Execute through TP1 (10005.0) and TP2 (9990.0)
+    eng.step(Bar(28860, 10015.0, 10016.0, 10004.0, 10005.0, 1.0), AggregatorStepResult())
+    assert eng._tp1_taken is True
+    eng.step(Bar(28920, 10005.0, 10006.0, 9989.0, 9990.0, 1.0), AggregatorStepResult())
+    assert eng.state == "IDLE"
+    assert len(closed) == 1
+    assert eng.summary()["Trades"] == 1
+    assert eng.summary()["Rejected_C1_Range"] == 0
+
+
+def test_zero_and_corrupt_c1_open_guard():
+    cfg = CRTConfig(crt_model="v2_3candle", entry_mode="c3_open", min_rr=1.0, zero_friction=True)
+    eng = CRT3CandleEngine(cfg)
+    c1_zero = Bar(0, 0.0, 100.0, 90.0, 95.0, 10.0)
+    c2 = Bar(14400, 95.0, 105.0, 92.0, 96.0, 10.0)
+    _feed_c1_c2(eng, c1_zero, c2, Bar(28800, 96.0, 97.0, 95.0, 96.0, 1.0))
+    assert eng.state == "IDLE"
+    assert eng.summary()["Trades"] == 0
+    assert eng.summary()["Rejected_C1_Range"] == 1
+
+    # Corrupt inverted bar (high < low) also rejects cleanly
+    eng2 = CRT3CandleEngine(CRTConfig(crt_model="v2_3candle", entry_mode="wick_oez", min_c1_range_bps=30.0))
+    c1_inv = Bar(0, 100.0, 90.0, 100.0, 95.0, 10.0)
+    _feed_c1_c2(eng2, c1_inv, c2, Bar(28800, 96.0, 97.0, 95.0, 96.0, 1.0))
+    assert eng2.state == "IDLE"
+    assert eng2.summary()["Rejected_C1_Range"] == 1
+
+
+def test_active_in_trade_immunity_on_narrow_c1():
+    closed = []
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        min_c1_range_bps=30.0,
+        min_rr=1.0,
+        tp_mode="static_tp2",
+        zero_friction=True,
+    )
+    eng = CRT3CandleEngine(cfg, on_trade_close=closed.append)
+    c1 = Bar(0, 10000.0, 10020.0, 9980.0, 10010.0, 10.0)
+    c2 = Bar(14400, 10010.0, 10022.0, 10000.0, 10016.0, 10.0)
+    _feed_c1_c2(eng, c1, c2, Bar(28800, 10016.0, 10017.0, 10015.0, 10016.0, 1.0))
+    assert eng.state == "IN_TRADE"
+    orig_sl = eng._sl
+    orig_active_sl = eng._active_sl
+    orig_tp1 = eng._tp1
+    orig_tp2 = eng._tp2
+
+    # Narrow 4H bar closes while prior trade is active
+    c3_narrow = Bar(28800, 10016.0, 10018.0, 10013.0, 10015.0, 10.0)
+    eng.step(Bar(43200, 10015.0, 10016.0, 10014.0, 10015.0, 1.0), AggregatorStepResult(closed_4h=c3_narrow, new_4h_opened=True))
+    assert eng.state == "IN_TRADE"
+    assert eng._sl == pytest.approx(orig_sl)
+    assert eng._active_sl == pytest.approx(orig_active_sl)
+    assert eng._tp1 == pytest.approx(orig_tp1)
+    assert eng._tp2 == pytest.approx(orig_tp2)
+
+    # Next 4H closes so c3_narrow shifts into _c1 while still IN_TRADE
+    c4 = Bar(43200, 10015.0, 10020.0, 10010.0, 10014.0, 10.0)
+    eng.step(Bar(57600, 10014.0, 10015.0, 10013.0, 10014.0, 1.0), AggregatorStepResult(closed_4h=c4, new_4h_opened=True))
+    assert eng.state == "IN_TRADE"
+    assert eng._sl == pytest.approx(orig_sl)
+    assert eng._active_sl == pytest.approx(orig_active_sl)
+    assert eng._tp1 == pytest.approx(orig_tp1)
+    assert eng._tp2 == pytest.approx(orig_tp2)
+    assert len(closed) == 0
+
+    # Original trade completes normally at TP2
+    eng.step(Bar(57660, 10014.0, 10015.0, 9979.0, 9980.0, 1.0), AggregatorStepResult())
+    assert eng.state == "IDLE"
+    assert len(closed) == 1
+    assert closed[0].exit_reason == "TP2"
+
+
+def test_cli_min_c1_range_bps_wiring(monkeypatch, tmp_path):
+    import csv
+    import backtest
+
+    with pytest.raises(ValueError):
+        CRTConfig(crt_model="v2_3candle", entry_mode="wick_oez", min_c1_range_bps=-1.0)
+    with pytest.raises(ValueError):
+        CRT3CandleEngine(CRTConfig(crt_model="v2_3candle", entry_mode="wick_oez"), min_c1_range_bps=-0.5)
+    assert StreamingCRTState(CRTConfig()).summary()["Rejected_C1_Range"] == 0
+
+    cli_path = str(Path(__file__).resolve().parent.parent / "backtest.py")
+    help_res = subprocess.run([sys.executable, cli_path, "--help"], capture_output=True, text=True)
+    assert help_res.returncode == 0
+    assert "--min-c1-range-bps" in help_res.stdout
+
+    captured = {}
+
+    def fake_run_backtest(**kwargs):
+        captured.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(backtest, "run_backtest", fake_run_backtest)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "backtest.py",
+            "--data",
+            "dummy.parquet",
+            "--crt-model",
+            "v2_3candle",
+            "--entry-mode",
+            "wick_oez",
+            "--min-c1-range-bps",
+            "25.0",
+        ],
+    )
+    backtest.main()
+    assert captured["crt_model"] == "v2_3candle"
+    assert captured["entry_mode"] == "wick_oez"
+    assert captured["min_c1_range_bps"] == pytest.approx(25.0)
+
+    monkeypatch.undo()
+    seen_engines = []
+    real_factory = backtest.create_crt_engine
+
+    def capture_engine(cfg, on_trade_close=None):
+        eng = real_factory(cfg, on_trade_close=on_trade_close)
+        seen_engines.append((cfg, eng))
+        return eng
+
+    summary_csv = str(tmp_path / "summary_v2.csv")
+    monkeypatch.setattr(backtest, "stream_m1_parquet", lambda path, batch_size=32768: iter(()))
+    monkeypatch.setattr(backtest, "create_crt_engine", capture_engine)
+    res = backtest.run_backtest(
+        data="dummy.parquet",
+        crt_model="v2_3candle",
+        entry_mode="wick_oez",
+        min_c1_range_bps=25.0,
+        trades_out=str(tmp_path / "trades_v2.csv"),
+        summary_out=summary_csv,
+        show_ui=False,
+    )
+    assert len(seen_engines) == 1
+    cfg_seen, eng_seen = seen_engines[0]
+    assert cfg_seen.min_c1_range_bps == pytest.approx(25.0)
+    assert isinstance(eng_seen, CRT3CandleEngine)
+    assert eng_seen.min_c1_range_bps == pytest.approx(25.0)
+    assert res["Rejected_C1_Range"] == 0
+
+    with open(summary_csv, "r", encoding="utf-8") as f:
+        headers = next(csv.reader(f))
+    assert "Rejected_C1_Range" in headers
+
+
+def test_htf_trend_counter_trend_rejection():
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        min_rr=1.0,
+        zero_friction=True,
+        htf_trend_filter=True,
+        htf_ema_period=120,
+    )
+
+    # 1. Bullish trend (C2.close > htf_ema_val) + Bearish High sweep -> rejected
+    eng_bull_trend = CRT3CandleEngine(cfg)
+    c1 = Bar(0, 95.0, 110.0, 90.0, 100.0, 10.0)
+    c2_bear_sweep = Bar(14400, 100.0, 112.0, 98.0, 108.0, 10.0)
+    c3_m1 = Bar(28800, 108.0, 109.0, 107.0, 108.0, 1.0)
+    _feed_c1_c2(eng_bull_trend, c1, c2_bear_sweep, c3_m1)
+    assert c2_bear_sweep.close > eng_bull_trend.htf_ema_val
+    assert eng_bull_trend.state == "IDLE"
+    assert eng_bull_trend.summary()["Trades"] == 0
+    assert eng_bull_trend.summary()["Rejected_HTF_Trend"] == 1
+
+    # 2. Bearish trend (C2.close < htf_ema_val) + Bullish Low sweep -> rejected
+    eng_bear_trend = CRT3CandleEngine(cfg)
+    c2_bull_sweep = Bar(14400, 100.0, 102.0, 88.0, 92.0, 10.0)
+    c3_m1_low = Bar(28800, 92.0, 93.0, 91.0, 92.0, 1.0)
+    _feed_c1_c2(eng_bear_trend, c1, c2_bull_sweep, c3_m1_low)
+    assert c2_bull_sweep.close < eng_bear_trend.htf_ema_val
+    assert eng_bear_trend.state == "IDLE"
+    assert eng_bear_trend.summary()["Trades"] == 0
+    assert eng_bear_trend.summary()["Rejected_HTF_Trend"] == 1
+
+    # 3. Exact neutral (C2.close == htf_ema_val) -> rejected for both high and low sweeps
+    cfg_neutral = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        min_rr=1.0,
+        zero_friction=True,
+        htf_trend_filter=True,
+        htf_ema_period=3,
+    )
+    eng_neutral = CRT3CandleEngine(cfg_neutral)
+    c2_neutral_sweep = Bar(14400, 100.0, 112.0, 98.0, 100.0, 10.0)
+    _feed_c1_c2(eng_neutral, c1, c2_neutral_sweep, Bar(28800, 100.0, 101.0, 99.0, 100.0, 1.0))
+    assert c2_neutral_sweep.close == eng_neutral.htf_ema_val
+    assert eng_neutral.state == "IDLE"
+    assert eng_neutral.summary()["Trades"] == 0
+    assert eng_neutral.summary()["Rejected_HTF_Trend"] == 1
+
+    eng_neutral_low = CRT3CandleEngine(cfg_neutral)
+    c2_neutral_low = Bar(14400, 100.0, 102.0, 88.0, 100.0, 10.0)
+    _feed_c1_c2(eng_neutral_low, c1, c2_neutral_low, Bar(28800, 100.0, 101.0, 99.0, 100.0, 1.0))
+    assert c2_neutral_low.close == eng_neutral_low.htf_ema_val
+    assert eng_neutral_low.state == "IDLE"
+    assert eng_neutral_low.summary()["Trades"] == 0
+    assert eng_neutral_low.summary()["Rejected_HTF_Trend"] == 1
+
+
+def test_htf_trend_aligned_pass():
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="wick_oez",
+        min_rr=1.0,
+        zero_friction=True,
+        htf_trend_filter=True,
+        htf_ema_period=120,
+    )
+
+    # 1. Bullish trend + Bullish Low sweep -> arms WAITING_LIMIT and fills LONG
+    eng_bull = CRT3CandleEngine(cfg)
+    c1_bull = Bar(0, 92.0, 120.0, 90.0, 92.0, 10.0)
+    c2_bull = Bar(14400, 92.0, 100.0, 88.0, 96.0, 10.0)
+    _feed_c1_c2(eng_bull, c1_bull, c2_bull, Bar(28800, 96.0, 97.0, 95.0, 96.0, 1.0))
+    assert c2_bull.close > eng_bull.htf_ema_val
+    assert eng_bull.state == "WAITING_LIMIT"
+    assert eng_bull.limit_price == pytest.approx(89.0)
+    assert eng_bull.summary()["Rejected_HTF_Trend"] == 0
+    eng_bull.step(Bar(28860, 95.0, 96.0, 88.5, 90.0, 1.0), AggregatorStepResult())
+    assert eng_bull.state == "IN_TRADE"
+    assert eng_bull._side == "LONG"
+    assert eng_bull._entry_price == pytest.approx(89.0)
+
+    # 2. Bearish trend + Bearish High sweep -> arms WAITING_LIMIT and fills SHORT
+    eng_bear = CRT3CandleEngine(cfg)
+    c1_bear = Bar(0, 108.0, 110.0, 80.0, 108.0, 10.0)
+    c2_bear = Bar(14400, 108.0, 112.0, 100.0, 104.0, 10.0)
+    _feed_c1_c2(eng_bear, c1_bear, c2_bear, Bar(28800, 104.0, 105.0, 103.0, 104.0, 1.0))
+    assert c2_bear.close < eng_bear.htf_ema_val
+    assert eng_bear.state == "WAITING_LIMIT"
+    assert eng_bear.limit_price == pytest.approx(111.0)
+    assert eng_bear.summary()["Rejected_HTF_Trend"] == 0
+    eng_bear.step(Bar(28860, 105.0, 111.5, 104.0, 110.0, 1.0), AggregatorStepResult())
+    assert eng_bear.state == "IN_TRADE"
+    assert eng_bear._side == "SHORT"
+    assert eng_bear._entry_price == pytest.approx(111.0)
+
+
+def test_htf_trend_backward_compatibility():
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        min_rr=1.0,
+        zero_friction=True,
+        htf_trend_filter=False,
+    )
+    eng = CRT3CandleEngine(cfg)
+    c1 = Bar(0, 95.0, 110.0, 90.0, 100.0, 10.0)
+    c2_counter = Bar(14400, 100.0, 112.0, 98.0, 108.0, 10.0)
+    _feed_c1_c2(eng, c1, c2_counter, Bar(28800, 108.0, 109.0, 107.0, 108.0, 1.0))
+    assert eng.state == "IN_TRADE"
+    assert eng._side == "SHORT"
+    assert eng.summary()["Rejected_HTF_Trend"] == 0
+    assert StreamingCRTState(CRTConfig()).summary()["Rejected_HTF_Trend"] == 0
+
+
+def test_htf_ema_validation_and_continuity():
+    with pytest.raises(ValueError, match="htf_ema_period must be > 0"):
+        CRTConfig(crt_model="v2_3candle", entry_mode="c3_open", htf_ema_period=0)
+    with pytest.raises(ValueError, match="htf_ema_period must be > 0"):
+        CRTConfig(crt_model="v2_3candle", entry_mode="c3_open", htf_ema_period=-10)
+
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        min_rr=1.0,
+        zero_friction=True,
+        htf_trend_filter=True,
+        htf_ema_period=10,
+    )
+    eng = CRT3CandleEngine(cfg)
+    c1 = Bar(0, 108.0, 110.0, 80.0, 108.0, 10.0)
+    c2 = Bar(14400, 108.0, 112.0, 100.0, 104.0, 10.0)
+    _feed_c1_c2(eng, c1, c2, Bar(28800, 104.0, 105.0, 103.0, 104.0, 1.0))
+    assert eng.state == "IN_TRADE"
+
+    ema_before = eng.htf_ema_val
+    expected_after_c2 = 104.0 * eng.ema_k + 108.0 * (1.0 - eng.ema_k)
+    assert ema_before == pytest.approx(expected_after_c2)
+
+    # Close a 4H bar while IN_TRADE; EMA must still update causally without affecting the open trade
+    c3 = Bar(28800, 104.0, 106.0, 101.0, 102.0, 10.0)
+    eng.step(Bar(43200, 102.0, 103.0, 101.0, 102.0, 1.0), AggregatorStepResult(closed_4h=c3, new_4h_opened=True))
+    assert eng.state == "IN_TRADE"
+    expected_after_c3 = 102.0 * eng.ema_k + ema_before * (1.0 - eng.ema_k)
+    assert eng.htf_ema_val == pytest.approx(expected_after_c3)
+
+
+def test_cli_htf_trend_filter_wiring(monkeypatch, tmp_path):
+    import csv
+    import backtest
+
+    cli_path = str(Path(__file__).resolve().parent.parent / "backtest.py")
+    help_res = subprocess.run([sys.executable, cli_path, "--help"], capture_output=True, text=True)
+    assert help_res.returncode == 0
+    assert "--htf-trend-filter" in help_res.stdout
+    assert "--htf-ema-period" in help_res.stdout
+
+    captured = {}
+
+    def fake_run_backtest(**kwargs):
+        captured.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(backtest, "run_backtest", fake_run_backtest)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "backtest.py",
+            "--data",
+            "dummy.parquet",
+            "--crt-model",
+            "v2_3candle",
+            "--entry-mode",
+            "wick_oez",
+            "--htf-trend-filter",
+            "--htf-ema-period",
+            "60",
+        ],
+    )
+    backtest.main()
+    assert captured["htf_trend_filter"] is True
+    assert captured["htf_ema_period"] == 60
+
+    monkeypatch.undo()
+    seen_engines = []
+    real_factory = backtest.create_crt_engine
+
+    def capture_engine(cfg, on_trade_close=None):
+        eng = real_factory(cfg, on_trade_close=on_trade_close)
+        seen_engines.append((cfg, eng))
+        return eng
+
+    summary_csv = str(tmp_path / "summary_htf.csv")
+    monkeypatch.setattr(backtest, "stream_m1_parquet", lambda path, batch_size=32768: iter(()))
+    monkeypatch.setattr(backtest, "create_crt_engine", capture_engine)
+    res = backtest.run_backtest(
+        data="dummy.parquet",
+        crt_model="v2_3candle",
+        entry_mode="wick_oez",
+        htf_trend_filter=True,
+        htf_ema_period=60,
+        trades_out=str(tmp_path / "trades_htf.csv"),
+        summary_out=summary_csv,
+        show_ui=False,
+    )
+    assert len(seen_engines) == 1
+    cfg_seen, eng_seen = seen_engines[0]
+    assert cfg_seen.htf_trend_filter is True
+    assert cfg_seen.htf_ema_period == 60
+    assert isinstance(eng_seen, CRT3CandleEngine)
+    assert eng_seen.htf_trend_filter is True
+    assert eng_seen.htf_ema_period == 60
+    assert res["Rejected_HTF_Trend"] == 0
+
+    with open(summary_csv, "r", encoding="utf-8") as f:
+        headers = next(csv.reader(f))
+    assert "Rejected_HTF_Trend" in headers
+
+
+def test_ltf_mss_long_and_short_execution_and_tight_stop():
+    # Long LTF MSS: C1 [100, 200], C1_eq=150. C2 sweeps 80, closes 110.
+    closed_long = []
+    cfg_long = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="ltf_mss",
+        ltf_swing_lookback=5,
+        sl_buffer_pts=1.0,
+        min_rr=2.0,
+        tp_mode="partial_50_be",
+        zero_friction=True,
+    )
+    eng_long = CRT3CandleEngine(cfg_long, on_trade_close=closed_long.append)
+    c1 = Bar(0, 120.0, 200.0, 100.0, 180.0, 10.0)
+    c2_bull = Bar(14400, 120.0, 125.0, 80.0, 110.0, 10.0)
+    _feed_c1_c2(eng_long, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
+    assert eng_long.state == "WAITING_LTF_MSS"
+    assert eng_long._ltf_count == 1
+
+    # Feed bars 1..4 to complete 5-bar rolling window: sw_high=116.0, sw_low=102.0
+    for ts, h, l, c in [
+        (28860, 114.0, 104.0, 112.0),
+        (28920, 115.0, 102.0, 113.0),
+        (28980, 116.0, 106.0, 114.0),
+        (29040, 115.0, 107.0, 114.0),
+    ]:
+        eng_long.step(Bar(ts, 112.0, h, l, c, 1.0), AggregatorStepResult())
+        assert eng_long.state == "WAITING_LTF_MSS"
+    assert eng_long._ltf_count == 5
+
+    # Bar 5 closes strictly above rolling swing high (117.0 > 116.0) -> PENDING_LTF_OPEN
+    eng_long.step(Bar(29100, 114.0, 118.0, 113.0, 117.0, 1.0), AggregatorStepResult())
+    assert eng_long.state == "PENDING_LTF_OPEN"
+    assert eng_long._pending_sl == pytest.approx(101.0)
+    assert eng_long._pending_sl > c2_bull.low
+
+    # Bar 6 opens at 117.0 -> enters IN_TRADE at m1_open=117.0, tight SL=101.0 (dist=16, rr_tp1=33/16=2.0625 >= 2.0)
+    eng_long.step(Bar(29160, 117.0, 120.0, 116.0, 119.0, 1.0), AggregatorStepResult())
+    assert eng_long.state == "IN_TRADE"
+    assert eng_long._side == "LONG"
+    assert eng_long._entry_price == pytest.approx(117.0)
+    assert eng_long._sl == pytest.approx(101.0)
+    assert eng_long._sl > c2_bull.low
+
+    # Bar 7 hits TP1=150.0, Bar 8 hits TP2=200.0
+    eng_long.step(Bar(29220, 119.0, 151.0, 118.0, 150.0, 1.0), AggregatorStepResult())
+    assert eng_long._tp1_taken is True
+    assert eng_long._active_sl == pytest.approx(117.0)
+    eng_long.step(Bar(29280, 150.0, 201.0, 149.0, 200.0, 1.0), AggregatorStepResult())
+    assert eng_long.state == "IDLE"
+    assert len(closed_long) == 1
+    assert closed_long[0].exit_reason == "TP2"
+
+    # Short LTF MSS: C1 [100, 200], C1_eq=150. C2 sweeps 220, closes 190.
+    closed_short = []
+    eng_short = CRT3CandleEngine(cfg_long, on_trade_close=closed_short.append)
+    c2_bear = Bar(14400, 185.0, 220.0, 180.0, 190.0, 10.0)
+    _feed_c1_c2(eng_short, c1, c2_bear, Bar(28800, 190.0, 195.0, 188.0, 189.0, 1.0))
+    assert eng_short.state == "WAITING_LTF_MSS"
+
+    # Bars 1..4 build rolling window: sw_high=198.0, sw_low=184.0
+    for ts, h, l, c in [
+        (28860, 196.0, 186.0, 188.0),
+        (28920, 198.0, 185.0, 187.0),
+        (28980, 194.0, 184.0, 186.0),
+        (29040, 193.0, 185.0, 186.0),
+    ]:
+        eng_short.step(Bar(ts, 188.0, h, l, c, 1.0), AggregatorStepResult())
+        assert eng_short.state == "WAITING_LTF_MSS"
+
+    # Bar 5 closes strictly below 184.0 (183.0 < 184.0) -> PENDING_LTF_OPEN
+    eng_short.step(Bar(29100, 186.0, 187.0, 182.0, 183.0, 1.0), AggregatorStepResult())
+    assert eng_short.state == "PENDING_LTF_OPEN"
+    assert eng_short._pending_sl == pytest.approx(199.0)
+    assert eng_short._pending_sl < c2_bear.high
+
+    # Bar 6 opens at 183.0 -> enters IN_TRADE SHORT (dist=16, rr_tp1=33/16=2.0625 >= 2.0)
+    eng_short.step(Bar(29160, 183.0, 184.0, 180.0, 181.0, 1.0), AggregatorStepResult())
+    assert eng_short.state == "IN_TRADE"
+    assert eng_short._side == "SHORT"
+    assert eng_short._entry_price == pytest.approx(183.0)
+    assert eng_short._sl == pytest.approx(199.0)
+    assert eng_short._sl < c2_bear.high
+
+    eng_short.step(Bar(29220, 181.0, 182.0, 149.0, 150.0, 1.0), AggregatorStepResult())
+    assert eng_short._tp1_taken is True
+    eng_short.step(Bar(29280, 150.0, 151.0, 99.0, 100.0, 1.0), AggregatorStepResult())
+    assert eng_short.state == "IDLE"
+    assert len(closed_short) == 1
+    assert closed_short[0].exit_reason == "TP2"
+
+
+def test_ltf_mss_pessimistic_c2_invalidation():
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="ltf_mss",
+        ltf_swing_lookback=5,
+        min_rr=1.0,
+        zero_friction=True,
+    )
+    c1 = Bar(0, 120.0, 200.0, 100.0, 180.0, 10.0)
+    c2_bull = Bar(14400, 120.0, 125.0, 80.0, 110.0, 10.0)
+
+    # 1. C2 extreme breached during lookback warmup
+    eng1 = CRT3CandleEngine(cfg)
+    _feed_c1_c2(eng1, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
+    assert eng1.state == "WAITING_LTF_MSS"
+    eng1.step(Bar(28860, 111.0, 112.0, 80.0, 110.0, 1.0), AggregatorStepResult())
+    assert eng1.state == "IDLE"
+    assert eng1.summary()["Trades"] == 0
+
+    # 2. Same-bar C2 breach + upward MSS close on bar 5 -> C2 invalidation runs FIRST
+    eng2 = CRT3CandleEngine(cfg)
+    _feed_c1_c2(eng2, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
+    for ts in (28860, 28920, 28980, 29040):
+        eng2.step(Bar(ts, 111.0, 115.0, 104.0, 112.0, 1.0), AggregatorStepResult())
+    assert eng2.state == "WAITING_LTF_MSS"
+    eng2.step(Bar(29100, 112.0, 120.0, 79.5, 118.0, 1.0), AggregatorStepResult())
+    assert eng2.state == "IDLE"
+    assert eng2.summary()["Trades"] == 0
+
+
+def test_ltf_mss_c3_4h_expiry():
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="ltf_mss",
+        ltf_swing_lookback=5,
+        min_rr=1.0,
+        zero_friction=True,
+    )
+    eng = CRT3CandleEngine(cfg)
+    c1 = Bar(0, 120.0, 200.0, 100.0, 180.0, 10.0)
+    c2_bull = Bar(14400, 120.0, 125.0, 80.0, 110.0, 10.0)
+    _feed_c1_c2(eng, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
+    assert eng.state == "WAITING_LTF_MSS"
+
+    c3_neutral = Bar(28800, 110.0, 120.0, 105.0, 115.0, 10.0)
+    eng.step(
+        Bar(43200, 115.0, 116.0, 114.0, 115.0, 1.0),
+        AggregatorStepResult(closed_4h=c3_neutral, new_4h_opened=True),
+    )
+    assert eng.state == "IDLE"
+    assert eng.summary()["Trades"] == 0
+
+
+def test_ltf_mss_fill_bar_pessimistic_sl_and_config_validation():
+    with pytest.raises(ValueError, match="ltf_swing_lookback must be >= 2"):
+        CRTConfig(crt_model="v2_3candle", entry_mode="ltf_mss", ltf_swing_lookback=1)
+    with pytest.raises(ValueError, match="ltf_swing_lookback must be >= 2"):
+        CRTConfig(crt_model="v2_3candle", entry_mode="ltf_mss", ltf_swing_lookback=0)
+
+    closed = []
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="ltf_mss",
+        ltf_swing_lookback=5,
+        sl_buffer_pts=1.0,
+        min_rr=1.5,
+        tp_mode="partial_50_be",
+        zero_friction=True,
+    )
+    eng = CRT3CandleEngine(cfg, on_trade_close=closed.append)
+    c1 = Bar(0, 120.0, 200.0, 100.0, 180.0, 10.0)
+    c2_bull = Bar(14400, 120.0, 125.0, 80.0, 110.0, 10.0)
+    _feed_c1_c2(eng, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
+    for ts, h, l in [
+        (28860, 114.0, 104.0),
+        (28920, 115.0, 102.0),
+        (28980, 116.0, 106.0),
+        (29040, 115.0, 107.0),
+    ]:
+        eng.step(Bar(ts, 112.0, h, l, 113.0, 1.0), AggregatorStepResult())
+    eng.step(Bar(29100, 114.0, 118.0, 113.0, 117.0, 1.0), AggregatorStepResult())
+    assert eng.state == "PENDING_LTF_OPEN"
+    assert eng._pending_sl == pytest.approx(101.0)
+
+    # Fill bar opens cleanly at 117.0, then hits BOTH tight SL=101.0 and TP1=150.0 -> must close at SL (never TP)
+    eng.step(Bar(29160, 117.0, 160.0, 100.0, 155.0, 1.0), AggregatorStepResult())
+    assert eng.state == "IDLE"
+    assert len(closed) == 1
+    assert closed[0].exit_reason == "SL"
+    assert closed[0].exit_price == pytest.approx(101.0)
+    assert closed[0].tp1_hit is False
+
+    # Fill bar without SL breach must NEVER credit TP on the fill bar itself
+    closed_no_tp = []
+    eng_no_tp = CRT3CandleEngine(cfg, on_trade_close=closed_no_tp.append)
+    _feed_c1_c2(eng_no_tp, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
+    for ts, h, l in [
+        (28860, 114.0, 104.0),
+        (28920, 115.0, 102.0),
+        (28980, 116.0, 106.0),
+        (29040, 115.0, 107.0),
+    ]:
+        eng_no_tp.step(Bar(ts, 112.0, h, l, 113.0, 1.0), AggregatorStepResult())
+    eng_no_tp.step(Bar(29100, 114.0, 118.0, 113.0, 117.0, 1.0), AggregatorStepResult())
+    eng_no_tp.step(Bar(29160, 117.0, 210.0, 116.0, 205.0, 1.0), AggregatorStepResult())
+    assert eng_no_tp.state == "IN_TRADE"
+    assert eng_no_tp._tp1_taken is False
+    assert len(closed_no_tp) == 0
+
+
+def test_ltf_mss_backward_compat_and_cli_wiring(monkeypatch, tmp_path):
+    import backtest
+
+    assert isinstance(create_crt_engine(CRTConfig(crt_model="v1_mss", entry_mode="market")), StreamingCRTState)
+    assert isinstance(create_crt_engine(CRTConfig(crt_model="v2_3candle", entry_mode="c3_open")), CRT3CandleEngine)
+    assert isinstance(create_crt_engine(CRTConfig(crt_model="v2_3candle", entry_mode="wick_oez")), CRT3CandleEngine)
+    assert isinstance(create_crt_engine(CRTConfig(crt_model="v2_3candle", entry_mode="ltf_mss")), CRT3CandleEngine)
+
+    cli_path = str(Path(__file__).resolve().parent.parent / "backtest.py")
+    help_res = subprocess.run([sys.executable, cli_path, "--help"], capture_output=True, text=True)
+    assert help_res.returncode == 0
+    assert "ltf_mss" in help_res.stdout
+    assert "--ltf-swing-lookback" in help_res.stdout
+
+    captured = {}
+
+    def fake_run_backtest(**kwargs):
+        captured.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(backtest, "run_backtest", fake_run_backtest)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "backtest.py",
+            "--data",
+            "dummy.parquet",
+            "--crt-model",
+            "v2_3candle",
+            "--entry-mode",
+            "ltf_mss",
+            "--ltf-swing-lookback",
+            "5",
+        ],
+    )
+    backtest.main()
+    assert captured["entry_mode"] == "ltf_mss"
+    assert captured["ltf_swing_lookback"] == 5
+
+    monkeypatch.undo()
+    seen_engines = []
+    real_factory = backtest.create_crt_engine
+
+    def capture_engine(cfg, on_trade_close=None):
+        eng = real_factory(cfg, on_trade_close=on_trade_close)
+        seen_engines.append((cfg, eng))
+        return eng
+
+    monkeypatch.setattr(backtest, "stream_m1_parquet", lambda path, batch_size=32768: iter(()))
+    monkeypatch.setattr(backtest, "create_crt_engine", capture_engine)
+    backtest.run_backtest(
+        data="dummy.parquet",
+        crt_model="v2_3candle",
+        entry_mode="ltf_mss",
+        ltf_swing_lookback=5,
+        trades_out=str(tmp_path / "trades_v3.csv"),
+        summary_out=str(tmp_path / "summary_v3.csv"),
+        show_ui=False,
+    )
+    assert len(seen_engines) == 1
+    cfg_seen, eng_seen = seen_engines[0]
+    assert cfg_seen.entry_mode == "ltf_mss"
+    assert cfg_seen.ltf_swing_lookback == 5
+    assert isinstance(eng_seen, CRT3CandleEngine)
+    assert eng_seen.ltf_swing_lookback == 5
