@@ -1,6 +1,7 @@
 from __future__ import annotations
+from collections import deque
 import datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -30,6 +31,141 @@ class AggregatorStepResult:
     new_5m_opened: bool = False
     new_4h_opened: bool = False
     htf_levels: Optional[HTFLevels] = None
+
+
+def _floor_m5_bucket(ts_sec: int) -> int:
+    """Floor an epoch-second timestamp to its 5-minute bucket boundary."""
+    return (ts_sec // 300) * 300
+
+
+def _is_m5_last_minute(ts_sec: int) -> bool:
+    """Return True when an epoch-second M1 bar is the closing minute (:04, :09, ..., :59) of a 5m bucket."""
+    return (ts_sec // 60) % 5 == 4
+
+
+@dataclass(slots=True)
+class SyntheticM5Bar:
+    """Zero-dict-overhead synthetic 5-minute OHLCV bar built from streaming M1 bars."""
+
+    bucket_ts: int
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    m1_count: int = 1
+
+
+@dataclass(slots=True)
+class M5Aggregator:
+    """
+    On-the-fly streaming M1 -> M5 aggregator with a fixed 10-bar ring buffer
+    and zero-lookahead 3-bar M5 fractal swing detection.
+    """
+
+    buffer: deque[SyntheticM5Bar] = field(default_factory=lambda: deque(maxlen=10))
+    _active: Optional[SyntheticM5Bar] = None
+    last_fractal_high: Optional[float] = None
+    last_fractal_low: Optional[float] = None
+    last_fractal_high_ts: Optional[int] = None
+    last_fractal_low_ts: Optional[int] = None
+
+    def reset(self) -> None:
+        self.buffer.clear()
+        self._active = None
+        self.last_fractal_high = None
+        self.last_fractal_low = None
+        self.last_fractal_high_ts = None
+        self.last_fractal_low_ts = None
+
+    def clear_fractals(self) -> None:
+        """Reset tracked fractal levels when a new 4H C2 sweep initiates WAITING_LTF_MSS."""
+        self.last_fractal_high = None
+        self.last_fractal_low = None
+        self.last_fractal_high_ts = None
+        self.last_fractal_low_ts = None
+
+    def update(
+        self,
+        ts: int,
+        open_: float,
+        high: float,
+        low: float,
+        close: float,
+        volume: float,
+        bucket_ts: Optional[int] = None,
+        is_bucket_last_minute: Optional[bool] = None,
+    ) -> Optional[SyntheticM5Bar]:
+        """
+        Feed one streaming M1 bar.
+        Returns a completed SyntheticM5Bar ONLY when a 5-minute candle closes:
+          - Immediately upon closing the 5th minute of the bucket (minute % 5 == 4), OR
+          - Upon bucket rollover if a data gap skipped minute % 5 == 4.
+        Updates confirmed 3-bar M5 fractals strictly upon M5 close (zero lookahead).
+        """
+        resolved_bucket = _floor_m5_bucket(ts) if bucket_ts is None else bucket_ts
+        resolved_last = (
+            _is_m5_last_minute(ts) if is_bucket_last_minute is None else is_bucket_last_minute
+        )
+        closed_bar: Optional[SyntheticM5Bar] = None
+
+        # Case A: Timestamp rolled into a new 5-minute bucket while a prior bar was still open (gap handling)
+        if self._active is not None and resolved_bucket != self._active.bucket_ts:
+            closed_bar = self._finalize_active()
+
+        # Open or update the current bucket in-place (zero allocation while accumulating)
+        if self._active is None:
+            self._active = SyntheticM5Bar(
+                bucket_ts=resolved_bucket,
+                open=open_,
+                high=high,
+                low=low,
+                close=close,
+                volume=volume,
+                m1_count=1,
+            )
+        else:
+            if high > self._active.high:
+                self._active.high = high
+            if low < self._active.low:
+                self._active.low = low
+            self._active.close = close
+            self._active.volume += volume
+            self._active.m1_count += 1
+
+        # Case B: Exact 5-minute boundary close (e.g., :04, :09, :14, ..., :59)
+        if resolved_last:
+            closed_bar = self._finalize_active()
+
+        return closed_bar
+
+    def _finalize_active(self) -> SyntheticM5Bar:
+        bar = self._active
+        assert bar is not None
+        self._active = None
+        self.buffer.append(bar)
+        self._update_3bar_fractals()
+        return bar
+
+    def _update_3bar_fractals(self) -> None:
+        """
+        Confirm 3-bar M5 fractal using strictly completed bars:
+          left = buffer[-3], mid = buffer[-2], right = buffer[-1].
+        Mid bar is confirmed ONLY once right bar closes (zero lookahead).
+        """
+        if len(self.buffer) < 3:
+            return
+        left = self.buffer[-3]
+        mid = self.buffer[-2]
+        right = self.buffer[-1]
+
+        if mid.high > left.high and mid.high > right.high:
+            self.last_fractal_high = mid.high
+            self.last_fractal_high_ts = mid.bucket_ts
+
+        if mid.low < left.low and mid.low < right.low:
+            self.last_fractal_low = mid.low
+            self.last_fractal_low_ts = mid.bucket_ts
 
 
 class StreamingBarAggregator:

@@ -123,6 +123,8 @@ def run_backtest(
     htf_trend_filter: bool = False,
     htf_ema_period: int = 120,
     ltf_swing_lookback: int = 5,
+    min_sl_points: float = 0.0,
+    max_sl_points: float = 0.0,
 ) -> dict:
     trades_dir = os.path.dirname(os.path.abspath(trades_out))
     summary_dir = os.path.dirname(os.path.abspath(summary_out))
@@ -179,6 +181,8 @@ def run_backtest(
         htf_trend_filter=htf_trend_filter,
         htf_ema_period=htf_ema_period,
         ltf_swing_lookback=ltf_swing_lookback,
+        min_sl_points=min_sl_points,
+        max_sl_points=max_sl_points,
     )
 
     agg = StreamingBarAggregator(ny_anchor_hour_offset=ny_anchor_offset)
@@ -217,6 +221,8 @@ def run_backtest(
                 engine.step(bar, step_res)
 
             bars_processed += n
+            del ts_arr, o_arr, h_arr, l_arr, c_arr, v_arr
+            gc.collect()
             enforce_rss_budget(max_rss_mb, strict=True)
 
             if show_ui and progress and task_id is not None:
@@ -326,6 +332,8 @@ def main() -> None:
         help="Trade entry execution mode",
     )
     parser.add_argument("--ltf-swing-lookback", type=int, default=5)
+    parser.add_argument("--min-sl-points", type=float, default=0.0, help="Minimum allowed SL distance in price points (0=unbounded)")
+    parser.add_argument("--max-sl-points", type=float, default=0.0, help="Maximum allowed SL distance in price points (0=unbounded)")
     parser.add_argument("--sl-buffer", type=float, default=0.0, help="Stop-loss tick buffer beyond sweep extreme")
     parser.add_argument("--min-c1-range-bps", type=float, default=0.0)
     parser.add_argument("--htf-trend-filter", action="store_true")
@@ -367,6 +375,8 @@ def main() -> None:
         htf_trend_filter=args.htf_trend_filter,
         htf_ema_period=args.htf_ema_period,
         ltf_swing_lookback=args.ltf_swing_lookback,
+        min_sl_points=args.min_sl_points,
+        max_sl_points=args.max_sl_points,
     )
 
 

@@ -617,7 +617,7 @@ def test_cli_htf_trend_filter_wiring(monkeypatch, tmp_path):
 
 
 def test_ltf_mss_long_and_short_execution_and_tight_stop():
-    # Long LTF MSS: C1 [100, 200], C1_eq=150. C2 sweeps 80, closes 110.
+    # Long LTF MSS (V3.1 Synthetic M5 3-bar fractal): C1 [100, 200], C1_eq=150. C2 sweeps 80, closes 110.
     closed_long = []
     cfg_long = CRTConfig(
         crt_model="v2_3candle",
@@ -633,76 +633,106 @@ def test_ltf_mss_long_and_short_execution_and_tight_stop():
     c2_bull = Bar(14400, 120.0, 125.0, 80.0, 110.0, 10.0)
     _feed_c1_c2(eng_long, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
     assert eng_long.state == "WAITING_LTF_MSS"
-    assert eng_long._ltf_count == 1
+    assert eng_long._mss_anchor_ts == 28800
 
-    # Feed bars 1..4 to complete 5-bar rolling window: sw_high=116.0, sw_low=102.0
-    for ts, h, l, c in [
-        (28860, 114.0, 104.0, 112.0),
-        (28920, 115.0, 102.0, 113.0),
-        (28980, 116.0, 106.0, 114.0),
-        (29040, 115.0, 107.0, 114.0),
-    ]:
-        eng_long.step(Bar(ts, 112.0, h, l, c, 1.0), AggregatorStepResult())
+    # Complete M5 bar 0 (28800..29040): high=112, low=105
+    for ts in (28860, 28920, 28980, 29040):
+        eng_long.step(Bar(ts, 111.0, 112.0, 105.0, 111.0, 1.0), AggregatorStepResult())
         assert eng_long.state == "WAITING_LTF_MSS"
-    assert eng_long._ltf_count == 5
 
-    # Bar 5 closes strictly above rolling swing high (117.0 > 116.0) -> PENDING_LTF_OPEN
-    eng_long.step(Bar(29100, 114.0, 118.0, 113.0, 117.0, 1.0), AggregatorStepResult())
+    # Complete M5 bar 1 (29100..29340): manipulation low=102, peak high=116 (candidate fractal center)
+    for ts, h, l, c in [
+        (29100, 112.0, 102.0, 108.0),
+        (29160, 114.0, 104.0, 113.0),
+        (29220, 116.0, 110.0, 115.0),
+        (29280, 115.0, 112.0, 114.0),
+        (29340, 115.0, 112.0, 114.0),
+    ]:
+        eng_long.step(Bar(ts, 111.0, h, l, c, 1.0), AggregatorStepResult())
+        assert eng_long.state == "WAITING_LTF_MSS"
+    assert eng_long.m5_aggregator.last_fractal_high is None
+
+    # Complete M5 bar 2 (29400..29640): high=114 < 116 -> confirms 3-bar M5 fractal high at 116.0
+    for ts in (29400, 29460, 29520, 29580, 29640):
+        eng_long.step(Bar(ts, 114.0, 114.0, 106.0, 113.0, 1.0), AggregatorStepResult())
+        assert eng_long.state == "WAITING_LTF_MSS"
+    assert eng_long.m5_aggregator.last_fractal_high == pytest.approx(116.0)
+
+    # M5 bar 3 (29700..29940): first 4 M1 bars stay WAITING_LTF_MSS even if intrabar closes > 116; M5 close triggers
+    for ts in (29700, 29760, 29820, 29880):
+        eng_long.step(Bar(ts, 113.0, 117.5, 112.0, 117.0, 1.0), AggregatorStepResult())
+        assert eng_long.state == "WAITING_LTF_MSS"
+    eng_long.step(Bar(29940, 116.0, 118.0, 115.0, 117.0, 1.0), AggregatorStepResult())
     assert eng_long.state == "PENDING_LTF_OPEN"
     assert eng_long._pending_sl == pytest.approx(101.0)
     assert eng_long._pending_sl > c2_bull.low
 
-    # Bar 6 opens at 117.0 -> enters IN_TRADE at m1_open=117.0, tight SL=101.0 (dist=16, rr_tp1=33/16=2.0625 >= 2.0)
-    eng_long.step(Bar(29160, 117.0, 120.0, 116.0, 119.0, 1.0), AggregatorStepResult())
+    # Next M1 bar (30000) opens at 117.0 -> enters IN_TRADE at m1_open=117.0, tight SL=101.0 (rr_tp1=33/16=2.0625 >= 2.0)
+    eng_long.step(Bar(30000, 117.0, 120.0, 116.0, 119.0, 1.0), AggregatorStepResult())
     assert eng_long.state == "IN_TRADE"
     assert eng_long._side == "LONG"
     assert eng_long._entry_price == pytest.approx(117.0)
     assert eng_long._sl == pytest.approx(101.0)
     assert eng_long._sl > c2_bull.low
 
-    # Bar 7 hits TP1=150.0, Bar 8 hits TP2=200.0
-    eng_long.step(Bar(29220, 119.0, 151.0, 118.0, 150.0, 1.0), AggregatorStepResult())
+    # Hit TP1=150.0, then TP2=200.0
+    eng_long.step(Bar(30060, 119.0, 151.0, 118.0, 150.0, 1.0), AggregatorStepResult())
     assert eng_long._tp1_taken is True
     assert eng_long._active_sl == pytest.approx(117.0)
-    eng_long.step(Bar(29280, 150.0, 201.0, 149.0, 200.0, 1.0), AggregatorStepResult())
+    eng_long.step(Bar(30120, 150.0, 201.0, 149.0, 200.0, 1.0), AggregatorStepResult())
     assert eng_long.state == "IDLE"
     assert len(closed_long) == 1
     assert closed_long[0].exit_reason == "TP2"
 
-    # Short LTF MSS: C1 [100, 200], C1_eq=150. C2 sweeps 220, closes 190.
+    # Short LTF MSS (V3.1 Synthetic M5 3-bar fractal): C1 [100, 200], C1_eq=150. C2 sweeps 220, closes 190.
     closed_short = []
     eng_short = CRT3CandleEngine(cfg_long, on_trade_close=closed_short.append)
     c2_bear = Bar(14400, 185.0, 220.0, 180.0, 190.0, 10.0)
     _feed_c1_c2(eng_short, c1, c2_bear, Bar(28800, 190.0, 195.0, 188.0, 189.0, 1.0))
     assert eng_short.state == "WAITING_LTF_MSS"
 
-    # Bars 1..4 build rolling window: sw_high=198.0, sw_low=184.0
-    for ts, h, l, c in [
-        (28860, 196.0, 186.0, 188.0),
-        (28920, 198.0, 185.0, 187.0),
-        (28980, 194.0, 184.0, 186.0),
-        (29040, 193.0, 185.0, 186.0),
-    ]:
-        eng_short.step(Bar(ts, 188.0, h, l, c, 1.0), AggregatorStepResult())
+    # M5 bar 0 (28800..29040): low=188, high=195
+    for ts in (28860, 28920, 28980, 29040):
+        eng_short.step(Bar(ts, 189.0, 195.0, 188.0, 189.0, 1.0), AggregatorStepResult())
         assert eng_short.state == "WAITING_LTF_MSS"
 
-    # Bar 5 closes strictly below 184.0 (183.0 < 184.0) -> PENDING_LTF_OPEN
-    eng_short.step(Bar(29100, 186.0, 187.0, 182.0, 183.0, 1.0), AggregatorStepResult())
+    # M5 bar 1 (29100..29340): manipulation high=198, fractal low=184
+    for ts, h, l, c in [
+        (29100, 198.0, 186.0, 192.0),
+        (29160, 196.0, 184.0, 186.0),
+        (29220, 192.0, 185.0, 187.0),
+        (29280, 191.0, 185.0, 186.0),
+        (29340, 191.0, 185.0, 186.0),
+    ]:
+        eng_short.step(Bar(ts, 190.0, h, l, c, 1.0), AggregatorStepResult())
+        assert eng_short.state == "WAITING_LTF_MSS"
+
+    # M5 bar 2 (29400..29640): low=186 > 184 -> confirms 3-bar M5 fractal low at 184.0
+    for ts in (29400, 29460, 29520, 29580, 29640):
+        eng_short.step(Bar(ts, 186.0, 193.0, 186.0, 187.0, 1.0), AggregatorStepResult())
+        assert eng_short.state == "WAITING_LTF_MSS"
+    assert eng_short.m5_aggregator.last_fractal_low == pytest.approx(184.0)
+
+    # M5 bar 3 (29700..29940): closes strictly below 184.0 (183.0 < 184.0) -> PENDING_LTF_OPEN
+    for ts in (29700, 29760, 29820, 29880):
+        eng_short.step(Bar(ts, 187.0, 188.0, 182.0, 183.0, 1.0), AggregatorStepResult())
+        assert eng_short.state == "WAITING_LTF_MSS"
+    eng_short.step(Bar(29940, 186.0, 187.0, 182.0, 183.0, 1.0), AggregatorStepResult())
     assert eng_short.state == "PENDING_LTF_OPEN"
     assert eng_short._pending_sl == pytest.approx(199.0)
     assert eng_short._pending_sl < c2_bear.high
 
-    # Bar 6 opens at 183.0 -> enters IN_TRADE SHORT (dist=16, rr_tp1=33/16=2.0625 >= 2.0)
-    eng_short.step(Bar(29160, 183.0, 184.0, 180.0, 181.0, 1.0), AggregatorStepResult())
+    # Next M1 bar (30000) opens at 183.0 -> enters IN_TRADE SHORT (dist=16, rr_tp1=33/16=2.0625 >= 2.0)
+    eng_short.step(Bar(30000, 183.0, 184.0, 180.0, 181.0, 1.0), AggregatorStepResult())
     assert eng_short.state == "IN_TRADE"
     assert eng_short._side == "SHORT"
     assert eng_short._entry_price == pytest.approx(183.0)
     assert eng_short._sl == pytest.approx(199.0)
     assert eng_short._sl < c2_bear.high
 
-    eng_short.step(Bar(29220, 181.0, 182.0, 149.0, 150.0, 1.0), AggregatorStepResult())
+    eng_short.step(Bar(30060, 181.0, 182.0, 149.0, 150.0, 1.0), AggregatorStepResult())
     assert eng_short._tp1_taken is True
-    eng_short.step(Bar(29280, 150.0, 151.0, 99.0, 100.0, 1.0), AggregatorStepResult())
+    eng_short.step(Bar(30120, 150.0, 151.0, 99.0, 100.0, 1.0), AggregatorStepResult())
     assert eng_short.state == "IDLE"
     assert len(closed_short) == 1
     assert closed_short[0].exit_reason == "TP2"
@@ -761,11 +791,34 @@ def test_ltf_mss_c3_4h_expiry():
     assert eng.summary()["Trades"] == 0
 
 
+def _arm_m5_bull_mss(eng: CRT3CandleEngine, c1: Bar, c2_bull: Bar) -> None:
+    _feed_c1_c2(eng, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
+    for ts in (28860, 28920, 28980, 29040):
+        eng.step(Bar(ts, 111.0, 112.0, 105.0, 111.0, 1.0), AggregatorStepResult())
+    for ts, h, l in [
+        (29100, 112.0, 102.0),
+        (29160, 114.0, 104.0),
+        (29220, 116.0, 110.0),
+        (29280, 115.0, 112.0),
+        (29340, 115.0, 112.0),
+    ]:
+        eng.step(Bar(ts, 111.0, h, l, 113.0, 1.0), AggregatorStepResult())
+    for ts in (29400, 29460, 29520, 29580, 29640):
+        eng.step(Bar(ts, 114.0, 114.0, 106.0, 113.0, 1.0), AggregatorStepResult())
+    for ts in (29700, 29760, 29820, 29880):
+        eng.step(Bar(ts, 113.0, 115.0, 112.0, 114.0, 1.0), AggregatorStepResult())
+    eng.step(Bar(29940, 114.0, 118.0, 113.0, 117.0, 1.0), AggregatorStepResult())
+
+
 def test_ltf_mss_fill_bar_pessimistic_sl_and_config_validation():
     with pytest.raises(ValueError, match="ltf_swing_lookback must be >= 2"):
         CRTConfig(crt_model="v2_3candle", entry_mode="ltf_mss", ltf_swing_lookback=1)
     with pytest.raises(ValueError, match="ltf_swing_lookback must be >= 2"):
         CRTConfig(crt_model="v2_3candle", entry_mode="ltf_mss", ltf_swing_lookback=0)
+    with pytest.raises(ValueError, match="min_sl_points must be >= 0.0"):
+        CRTConfig(crt_model="v2_3candle", entry_mode="ltf_mss", min_sl_points=-1.0)
+    with pytest.raises(ValueError, match="max_sl_points must be >= min_sl_points"):
+        CRTConfig(crt_model="v2_3candle", entry_mode="ltf_mss", min_sl_points=20.0, max_sl_points=10.0)
 
     closed = []
     cfg = CRTConfig(
@@ -780,20 +833,12 @@ def test_ltf_mss_fill_bar_pessimistic_sl_and_config_validation():
     eng = CRT3CandleEngine(cfg, on_trade_close=closed.append)
     c1 = Bar(0, 120.0, 200.0, 100.0, 180.0, 10.0)
     c2_bull = Bar(14400, 120.0, 125.0, 80.0, 110.0, 10.0)
-    _feed_c1_c2(eng, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
-    for ts, h, l in [
-        (28860, 114.0, 104.0),
-        (28920, 115.0, 102.0),
-        (28980, 116.0, 106.0),
-        (29040, 115.0, 107.0),
-    ]:
-        eng.step(Bar(ts, 112.0, h, l, 113.0, 1.0), AggregatorStepResult())
-    eng.step(Bar(29100, 114.0, 118.0, 113.0, 117.0, 1.0), AggregatorStepResult())
+    _arm_m5_bull_mss(eng, c1, c2_bull)
     assert eng.state == "PENDING_LTF_OPEN"
     assert eng._pending_sl == pytest.approx(101.0)
 
     # Fill bar opens cleanly at 117.0, then hits BOTH tight SL=101.0 and TP1=150.0 -> must close at SL (never TP)
-    eng.step(Bar(29160, 117.0, 160.0, 100.0, 155.0, 1.0), AggregatorStepResult())
+    eng.step(Bar(30000, 117.0, 160.0, 100.0, 155.0, 1.0), AggregatorStepResult())
     assert eng.state == "IDLE"
     assert len(closed) == 1
     assert closed[0].exit_reason == "SL"
@@ -803,16 +848,8 @@ def test_ltf_mss_fill_bar_pessimistic_sl_and_config_validation():
     # Fill bar without SL breach must NEVER credit TP on the fill bar itself
     closed_no_tp = []
     eng_no_tp = CRT3CandleEngine(cfg, on_trade_close=closed_no_tp.append)
-    _feed_c1_c2(eng_no_tp, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
-    for ts, h, l in [
-        (28860, 114.0, 104.0),
-        (28920, 115.0, 102.0),
-        (28980, 116.0, 106.0),
-        (29040, 115.0, 107.0),
-    ]:
-        eng_no_tp.step(Bar(ts, 112.0, h, l, 113.0, 1.0), AggregatorStepResult())
-    eng_no_tp.step(Bar(29100, 114.0, 118.0, 113.0, 117.0, 1.0), AggregatorStepResult())
-    eng_no_tp.step(Bar(29160, 117.0, 210.0, 116.0, 205.0, 1.0), AggregatorStepResult())
+    _arm_m5_bull_mss(eng_no_tp, c1, c2_bull)
+    eng_no_tp.step(Bar(30000, 117.0, 210.0, 116.0, 205.0, 1.0), AggregatorStepResult())
     assert eng_no_tp.state == "IN_TRADE"
     assert eng_no_tp._tp1_taken is False
     assert len(closed_no_tp) == 0

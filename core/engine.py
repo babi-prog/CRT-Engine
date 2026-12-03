@@ -3,7 +3,15 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from core.aggregator import AggregatorStepResult, Bar, HTFLevels
+from core.aggregator import (
+    AggregatorStepResult,
+    Bar,
+    HTFLevels,
+    M5Aggregator,
+    SyntheticM5Bar,
+    _floor_m5_bucket,
+    _is_m5_last_minute,
+)
 
 
 class SummaryDict(dict):
@@ -37,6 +45,8 @@ class CRTConfig:
     htf_trend_filter: bool = False
     htf_ema_period: int = 120
     ltf_swing_lookback: int = 5
+    min_sl_points: float = 0.0
+    max_sl_points: float = 0.0
 
     def __post_init__(self) -> None:
         if self.session_filter not in ("all", "ny", "london_ny"):
@@ -67,6 +77,12 @@ class CRTConfig:
             raise ValueError("htf_ema_period must be > 0")
         if self.ltf_swing_lookback < 2:
             raise ValueError("ltf_swing_lookback must be >= 2")
+        if self.min_sl_points < 0.0:
+            raise ValueError("min_sl_points must be >= 0.0")
+        if self.max_sl_points < 0.0:
+            raise ValueError("max_sl_points must be >= 0.0")
+        if self.max_sl_points > 0.0 and self.max_sl_points < self.min_sl_points:
+            raise ValueError("max_sl_points must be >= min_sl_points")
         if self.zero_friction:
             self.fee_bps_per_side = 0.0
             self.slippage_bps_per_side = 0.0
@@ -721,7 +737,7 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
 
 
 class CRT3CandleEngine(_BaseStreamingCRTEngine):
-    """V2 Pure 3-Candle CRT Engine with causal C1/C2/C3 state machine."""
+    """V2/V3.1 Pure 3-Candle CRT Engine with causal C1/C2/C3 and Synthetic M5 fractal MSS."""
 
     __slots__ = (
         "_c1",
@@ -735,13 +751,14 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         "rejected_htf_trend_count",
         "ema_k",
         "ltf_swing_lookback",
-        "_ltf_highs",
-        "_ltf_lows",
-        "_ltf_idx",
-        "_ltf_count",
+        "min_sl_points",
+        "max_sl_points",
+        "rejected_sl_bounds_count",
+        "m5_aggregator",
         "_ltf_c2_extreme",
-        "_ltf_swing_high",
-        "_ltf_swing_low",
+        "_manip_swing_low",
+        "_manip_swing_high",
+        "_mss_anchor_ts",
     )
 
     def __init__(
@@ -769,29 +786,41 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         self.htf_ema_val: float = 0.0
         self.rejected_htf_trend_count: int = 0
         self.ltf_swing_lookback: int = cfg.ltf_swing_lookback
-        self._ltf_highs: list[float] = [0.0] * self.ltf_swing_lookback
-        self._ltf_lows: list[float] = [0.0] * self.ltf_swing_lookback
-        self._ltf_idx: int = 0
-        self._ltf_count: int = 0
+        self.min_sl_points: float = cfg.min_sl_points
+        self.max_sl_points: float = cfg.max_sl_points
+        self.rejected_sl_bounds_count: int = 0
+        self.m5_aggregator: M5Aggregator = M5Aggregator()
         self._ltf_c2_extreme: float = 0.0
-        self._ltf_swing_high: float = 0.0
-        self._ltf_swing_low: float = 0.0
+        self._manip_swing_low: float = 0.0
+        self._manip_swing_high: float = 0.0
+        self._mss_anchor_ts: int = 0
 
     def _clear_pending(self) -> None:
         super()._clear_pending()
-        self._ltf_idx = 0
-        self._ltf_count = 0
         self._ltf_c2_extreme = 0.0
-        self._ltf_swing_high = 0.0
-        self._ltf_swing_low = 0.0
+        self._manip_swing_low = 0.0
+        self._manip_swing_high = 0.0
+        self._mss_anchor_ts = 0
 
     def _close_portion(self, exit_price: float, close_qty: float, reason: str, exit_ts: int) -> None:
         super()._close_portion(exit_price, close_qty, reason, exit_ts)
-        self._ltf_idx = 0
-        self._ltf_count = 0
         self._ltf_c2_extreme = 0.0
-        self._ltf_swing_high = 0.0
-        self._ltf_swing_low = 0.0
+        self._manip_swing_low = 0.0
+        self._manip_swing_high = 0.0
+        self._mss_anchor_ts = 0
+
+    def _feed_m5(self, m1_bar: Bar) -> Optional[SyntheticM5Bar]:
+        ts = m1_bar.ts_open
+        return self.m5_aggregator.update(
+            ts,
+            m1_bar.open,
+            m1_bar.high,
+            m1_bar.low,
+            m1_bar.close,
+            m1_bar.volume,
+            _floor_m5_bucket(ts),
+            _is_m5_last_minute(ts),
+        )
 
     def summary(self) -> SummaryDict:
         res = super().summary()
@@ -808,6 +837,8 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             step_res, m1_bar = m1_bar, step_res
         if step_res is None or m1_bar is None:
             return
+
+        is_ltf_mss = self.cfg.entry_mode == "ltf_mss"
 
         if step_res.closed_4h is not None:
             self._c1, self._c2 = self._c2, step_res.closed_4h
@@ -830,19 +861,39 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
                     self._evaluate_c1_c2(m1_bar)
                     if self.state == "IN_TRADE":
                         self._resolve_m1(m1_bar)
+                        if is_ltf_mss:
+                            self._feed_m5(m1_bar)
                         return
                     if self.state == "WAITING_LIMIT":
                         self._check_waiting_limit(m1_bar)
                         return
 
+        # Priority 1: Active position exit (SL strictly before TP)
         if self.state == "IN_TRADE":
             self._resolve_m1(m1_bar)
-        elif self.state == "WAITING_LIMIT":
-            self._check_waiting_limit(m1_bar)
-        elif self.state == "WAITING_LTF_MSS":
-            self._process_waiting_ltf_mss(m1_bar)
-        elif self.state == "PENDING_LTF_OPEN":
+            if is_ltf_mss:
+                self._feed_m5(m1_bar)
+            return
+
+        # Priority 2: Pending entry execution at next M1 bar open
+        if self.state == "PENDING_LTF_OPEN":
             self._process_pending_ltf_open(m1_bar)
+            if is_ltf_mss:
+                self._feed_m5(m1_bar)
+            return
+
+        if self.state == "WAITING_LIMIT":
+            self._check_waiting_limit(m1_bar)
+            return
+
+        # Priority 3: WAITING_LTF_MSS invalidation strictly before M5 fractal MSS trigger
+        if self.state == "WAITING_LTF_MSS":
+            self._process_waiting_ltf_mss(m1_bar)
+            return
+
+        # Keep M5 ring buffer warm continuously across 4H boundaries when IDLE
+        if is_ltf_mss:
+            self._feed_m5(m1_bar)
 
     update = step
     on_bar = step
@@ -885,10 +936,11 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
                 return
 
         if self.cfg.entry_mode == "ltf_mss":
-            self._ltf_idx = 0
-            self._ltf_count = 0
-            self._ltf_swing_high = 0.0
-            self._ltf_swing_low = 0.0
+            # Anchor fractals strictly to the active C3 manipulation structure (cannot trigger in 1st C3 M5 bar)
+            self.m5_aggregator.clear_fractals()
+            self._mss_anchor_ts = _floor_m5_bucket(m1_bar.ts_open)
+            self._manip_swing_low = m1_bar.low
+            self._manip_swing_high = m1_bar.high
             if swept_low:
                 self._pending_side = "LONG"
                 self._ltf_c2_extreme = c2.low
@@ -949,47 +1001,67 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         side = self._pending_side
         if side is None:
             self._clear_pending()
+            self._feed_m5(m1_bar)
             return
 
-        m1_high = m1_bar.high
-        m1_low = m1_bar.low
-        m1_close = m1_bar.close
+        # 1. Pessimistic 4H C2 & Session Invalidation FIRST (before M5 MSS check)
+        if self.cfg.session_filter != "all" and not self._in_session(m1_bar.ts_open):
+            self._clear_pending()
+            self._feed_m5(m1_bar)
+            return
 
-        # 1. Pessimistic C2 Invalidation FIRST (before MSS check)
         if side == "LONG":
-            if m1_low <= self._ltf_c2_extreme:
+            if m1_bar.low <= self._ltf_c2_extreme:
                 self._clear_pending()
+                self._feed_m5(m1_bar)
                 return
         else:
-            if m1_high >= self._ltf_c2_extreme:
+            if m1_bar.high >= self._ltf_c2_extreme:
                 self._clear_pending()
+                self._feed_m5(m1_bar)
                 return
 
-        # 2. Causal MSS Check BEFORE pushing current bar into ring buffer
-        if self._ltf_count >= self.ltf_swing_lookback:
-            sw_high = max(self._ltf_highs)
-            sw_low = min(self._ltf_lows)
-            self._ltf_swing_high = sw_high
-            self._ltf_swing_low = sw_low
-            if side == "LONG" and m1_close > sw_high:
-                self._pending_sl = sw_low - self.cfg.sl_buffer_pts
-                self.state = "PENDING_LTF_OPEN"
-                return
-            if side == "SHORT" and m1_close < sw_low:
-                self._pending_sl = sw_high + self.cfg.sl_buffer_pts
-                self.state = "PENDING_LTF_OPEN"
-                return
+        # 2. Track local manipulation swing extreme across M1 bars in WAITING_LTF_MSS
+        if m1_bar.low < self._manip_swing_low:
+            self._manip_swing_low = m1_bar.low
+        if m1_bar.high > self._manip_swing_high:
+            self._manip_swing_high = m1_bar.high
 
-        # 3. In-Place Ring Buffer Update
-        self._ltf_highs[self._ltf_idx] = m1_high
-        self._ltf_lows[self._ltf_idx] = m1_low
-        self._ltf_idx = (self._ltf_idx + 1) % self.ltf_swing_lookback
-        if self._ltf_count < self.ltf_swing_lookback:
-            self._ltf_count += 1
+        # 3. Feed Synthetic M5 Aggregator and check 3-bar M5 Fractal MSS ONLY on M5 close
+        closed_m5 = self._feed_m5(m1_bar)
+        if closed_m5 is None or closed_m5.bucket_ts < self._mss_anchor_ts:
+            return
+
+        if side == "LONG":
+            f_high = self.m5_aggregator.last_fractal_high
+            f_ts = self.m5_aggregator.last_fractal_high_ts
+            if (
+                f_high is not None
+                and f_ts is not None
+                and f_ts >= self._mss_anchor_ts
+                and closed_m5.close > f_high
+            ):
+                self._pending_sl = self._manip_swing_low - self.cfg.sl_buffer_pts
+                self.state = "PENDING_LTF_OPEN"
+        else:
+            f_low = self.m5_aggregator.last_fractal_low
+            f_ts = self.m5_aggregator.last_fractal_low_ts
+            if (
+                f_low is not None
+                and f_ts is not None
+                and f_ts >= self._mss_anchor_ts
+                and closed_m5.close < f_low
+            ):
+                self._pending_sl = self._manip_swing_high + self.cfg.sl_buffer_pts
+                self.state = "PENDING_LTF_OPEN"
 
     def _process_pending_ltf_open(self, m1_bar: Bar) -> None:
         side = self._pending_side
         if side is None:
+            self._clear_pending()
+            return
+
+        if self.cfg.session_filter != "all" and not self._in_session(m1_bar.ts_open):
             self._clear_pending()
             return
 
@@ -1008,9 +1080,18 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
                 self._clear_pending()
                 return
 
-        # 2. Geometry & Hard TP1 R:R Gate
+        # 2. Geometry, SL Bounds, & Hard TP1 R:R Gate
         sl_dist = abs(entry - sl)
         if sl_dist <= 0.0:
+            self._clear_pending()
+            return
+
+        if self.min_sl_points > 0.0 and sl_dist < self.min_sl_points:
+            self.rejected_sl_bounds_count += 1
+            self._clear_pending()
+            return
+        if self.max_sl_points > 0.0 and sl_dist > self.max_sl_points:
+            self.rejected_sl_bounds_count += 1
             self._clear_pending()
             return
 
