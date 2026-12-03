@@ -246,7 +246,7 @@ def run_backtest(
     with open(summary_out, "w", newline="", encoding="utf-8") as sf:
         sw = csv.writer(sf)
         sw.writerow([
-            "Symbol", "Bars_Processed", "Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Win_Rate%",
+            "Symbol", "Bars_Processed", "Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Win_Rate%",
             "Gross_PnL", "Net_PnL", "Profit_Factor", "Expectancy_R",
             "Max_DD%", "Max_Breakeven_Fee_bps", "Peak_RSS_MB", "Elapsed_Sec",
         ])
@@ -257,6 +257,7 @@ def run_backtest(
             summary["Rejected_RR"],
             summary.get("Rejected_C1_Range", 0),
             summary.get("Rejected_HTF_Trend", 0),
+            summary.get("Rejected_SL_Bounds", 0),
             f"{summary['Win_Rate%']:.2f}",
             f"{summary['Gross_PnL']:.2f}",
             f"{summary['Net_PnL']:.2f}",
@@ -280,6 +281,7 @@ def run_backtest(
         table.add_row("Rejected R:R", str(summary["Rejected_RR"]))
         table.add_row("Rejected C1 Range", str(summary.get("Rejected_C1_Range", 0)))
         table.add_row("Rejected HTF Trend", str(summary.get("Rejected_HTF_Trend", 0)))
+        table.add_row("Rejected SL Bounds", str(summary.get("Rejected_SL_Bounds", 0)))
         table.add_row("Win Rate", f"{summary['Win_Rate%']:.2f}%")
         table.add_row("Gross PnL", f"${summary['Gross_PnL']:,.2f}")
         table.add_row("Net PnL", f"${summary['Net_PnL']:,.2f}")

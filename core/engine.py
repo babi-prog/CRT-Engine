@@ -144,6 +144,9 @@ class _BaseStreamingCRTEngine:
         "state",
         "limit_price",
         "rejected_rr_count",
+        "min_sl_points",
+        "max_sl_points",
+        "rejected_sl_bounds_count",
         "_pending_side",
         "_pending_sl",
         "_pending_tp1",
@@ -191,6 +194,9 @@ class _BaseStreamingCRTEngine:
         self.state = "IDLE"
         self.limit_price: float = 0.0
         self.rejected_rr_count: int = 0
+        self.min_sl_points: float = cfg.min_sl_points
+        self.max_sl_points: float = cfg.max_sl_points
+        self.rejected_sl_bounds_count: int = 0
 
         self._pending_side: Optional[str] = None
         self._pending_sl: float = 0.0
@@ -427,6 +433,7 @@ class _BaseStreamingCRTEngine:
                 "Rejected_RR": self.rejected_rr_count,
                 "Rejected_C1_Range": 0,
                 "Rejected_HTF_Trend": 0,
+                "Rejected_SL_Bounds": self.rejected_sl_bounds_count,
                 "Win_Rate%": win_rate,
                 "Gross_PnL": self._gross_pnl,
                 "Net_PnL": self._net_pnl,
@@ -436,6 +443,19 @@ class _BaseStreamingCRTEngine:
                 "Max_Breakeven_Fee_bps": be_fee_bps,
             }
         )
+
+    @property
+    def rejected_sl_bounds(self) -> int:
+        return self.rejected_sl_bounds_count
+
+    def _check_sl_bounds(self, sl_dist: float) -> bool:
+        if self.min_sl_points > 0.0 and sl_dist < self.min_sl_points:
+            self.rejected_sl_bounds_count += 1
+            return False
+        if self.max_sl_points > 0.0 and sl_dist > self.max_sl_points:
+            self.rejected_sl_bounds_count += 1
+            return False
+        return True
 
 
 class StreamingCRTState(_BaseStreamingCRTEngine):
@@ -530,7 +550,10 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
             return
 
         sl_dist = (entry - sl) if side == "LONG" else (sl - entry)
-        if sl_dist <= 0:
+        if sl_dist <= 1e-12:
+            self._clear_pending()
+            return
+        if not self._check_sl_bounds(sl_dist):
             self._clear_pending()
             return
 
@@ -621,7 +644,10 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
             rr1 = (tp1 - limit_price) / sl_dist if sl_dist > 0.0 else 0.0
             rr2 = (tp2 - limit_price) / sl_dist if sl_dist > 0.0 else 0.0
 
-        if sl_dist <= 0.0:
+        if sl_dist <= 1e-12:
+            self._clear_pending()
+            return
+        if not self._check_sl_bounds(sl_dist):
             self._clear_pending()
             return
 
@@ -751,9 +777,6 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         "rejected_htf_trend_count",
         "ema_k",
         "ltf_swing_lookback",
-        "min_sl_points",
-        "max_sl_points",
-        "rejected_sl_bounds_count",
         "m5_aggregator",
         "_ltf_c2_extreme",
         "_manip_swing_low",
@@ -786,9 +809,6 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         self.htf_ema_val: float = 0.0
         self.rejected_htf_trend_count: int = 0
         self.ltf_swing_lookback: int = cfg.ltf_swing_lookback
-        self.min_sl_points: float = cfg.min_sl_points
-        self.max_sl_points: float = cfg.max_sl_points
-        self.rejected_sl_bounds_count: int = 0
         self.m5_aggregator: M5Aggregator = M5Aggregator()
         self._ltf_c2_extreme: float = 0.0
         self._manip_swing_low: float = 0.0
@@ -904,30 +924,28 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         if c1 is None or c2 is None:
             return
 
-        if c1.open <= 0.0 or c1.high < c1.low:
-            self.rejected_c1_range_count += 1
+        # 1. Flat / Corrupt Bar Guard FIRST (silent return, do NOT increment rejected_c1_range)
+        if c1.open <= 0.0 or c1.high <= c1.low or c2.open <= 0.0 or c2.high <= c2.low:
             return
-        c1_range_bps = ((c1.high - c1.low) / c1.open) * 10000.0
+
+        # 2. Valid CRT Sweep Geometry SECOND (must pass BEFORE C1 range check)
+        c1_high = c1.high
+        c1_low = c1.low
+        swept_high = c2.high > c1_high
+        swept_low = c2.low < c1_low
+        closed_inside = c1_low < c2.close < c1_high
+        if not ((swept_high ^ swept_low) and closed_inside):
+            return
+
+        # 3. C1 Range Filter THIRD (now tallies ONLY true CRT sweeps failing range floor)
+        c1_range_bps = ((c1_high - c1_low) / c1.open) * 10000.0
         if c1_range_bps < self.min_c1_range_bps:
             self.rejected_c1_range_count += 1
             return
 
-        c1_high = c1.high
-        c1_low = c1.low
-        if c1_high <= c1_low:
-            return
         c1_eq = (c1_high + c1_low) * 0.5
 
-        swept_high = c2.high > c1_high
-        swept_low = c2.low < c1_low
-        closed_inside = c1_low < c2.close < c1_high
-
-        if not closed_inside or (swept_high and swept_low) or (not swept_high and not swept_low):
-            return
-
-        if self.cfg.session_filter != "all" and not self._in_session(m1_bar.ts_open):
-            return
-
+        # 4. HTF Trend Filter FOURTH
         if self.htf_trend_filter and self.htf_ema_val > 0.0:
             if (swept_high and c2.close >= self.htf_ema_val) or (
                 swept_low and c2.close <= self.htf_ema_val
@@ -956,6 +974,9 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self.state = "WAITING_LTF_MSS"
             return
 
+        if self.cfg.entry_mode == "c3_open" and not self._in_session(m1_bar.ts_open):
+            return
+
         if swept_high:
             side = "SHORT"
             sl = c2.high + self.cfg.sl_buffer_pts
@@ -971,7 +992,9 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
 
         entry_ref = m1_bar.open if self.cfg.entry_mode == "c3_open" else oez
         sl_dist = abs(entry_ref - sl)
-        if sl_dist <= 0.0:
+        if sl_dist <= 1e-12:
+            return
+        if not self._check_sl_bounds(sl_dist):
             return
 
         geom_ok = (sl < entry_ref < tp1 < tp2) if side == "LONG" else (sl > entry_ref > tp1 > tp2)
@@ -1004,12 +1027,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self._feed_m5(m1_bar)
             return
 
-        # 1. Pessimistic 4H C2 & Session Invalidation FIRST (before M5 MSS check)
-        if self.cfg.session_filter != "all" and not self._in_session(m1_bar.ts_open):
-            self._clear_pending()
-            self._feed_m5(m1_bar)
-            return
-
+        # 1. Pessimistic 4H C2 Invalidation FIRST (before M5 MSS check)
         if side == "LONG":
             if m1_bar.low <= self._ltf_c2_extreme:
                 self._clear_pending()
@@ -1040,6 +1058,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
                 and f_ts is not None
                 and f_ts >= self._mss_anchor_ts
                 and closed_m5.close > f_high
+                and self._in_session(closed_m5.bucket_ts)
             ):
                 self._pending_sl = self._manip_swing_low - self.cfg.sl_buffer_pts
                 self.state = "PENDING_LTF_OPEN"
@@ -1051,6 +1070,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
                 and f_ts is not None
                 and f_ts >= self._mss_anchor_ts
                 and closed_m5.close < f_low
+                and self._in_session(closed_m5.bucket_ts)
             ):
                 self._pending_sl = self._manip_swing_high + self.cfg.sl_buffer_pts
                 self.state = "PENDING_LTF_OPEN"
@@ -1061,7 +1081,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self._clear_pending()
             return
 
-        if self.cfg.session_filter != "all" and not self._in_session(m1_bar.ts_open):
+        if not self._in_session(m1_bar.ts_open):
             self._clear_pending()
             return
 
@@ -1082,16 +1102,10 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
 
         # 2. Geometry, SL Bounds, & Hard TP1 R:R Gate
         sl_dist = abs(entry - sl)
-        if sl_dist <= 0.0:
+        if sl_dist <= 1e-12:
             self._clear_pending()
             return
-
-        if self.min_sl_points > 0.0 and sl_dist < self.min_sl_points:
-            self.rejected_sl_bounds_count += 1
-            self._clear_pending()
-            return
-        if self.max_sl_points > 0.0 and sl_dist > self.max_sl_points:
-            self.rejected_sl_bounds_count += 1
+        if not self._check_sl_bounds(sl_dist):
             self._clear_pending()
             return
 
@@ -1132,9 +1146,12 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             if m1_bar.low > self.limit_price:
                 return
 
+        if not self._in_session(m1_bar.ts_open):
+            return
+
         # 2. Fill at exact OEZ price; never credit TP on the fill bar itself
         sl_dist = abs(self.limit_price - self._pending_sl)
-        if sl_dist <= 0.0:
+        if sl_dist <= 1e-12:
             self._clear_pending()
             return
 

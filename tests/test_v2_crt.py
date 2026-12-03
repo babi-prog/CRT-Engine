@@ -266,14 +266,14 @@ def test_zero_and_corrupt_c1_open_guard():
     _feed_c1_c2(eng, c1_zero, c2, Bar(28800, 96.0, 97.0, 95.0, 96.0, 1.0))
     assert eng.state == "IDLE"
     assert eng.summary()["Trades"] == 0
-    assert eng.summary()["Rejected_C1_Range"] == 1
+    assert eng.summary()["Rejected_C1_Range"] == 0
 
-    # Corrupt inverted bar (high < low) also rejects cleanly
+    # Corrupt inverted bar (high < low) also returns silently without incrementing Rejected_C1_Range
     eng2 = CRT3CandleEngine(CRTConfig(crt_model="v2_3candle", entry_mode="wick_oez", min_c1_range_bps=30.0))
     c1_inv = Bar(0, 100.0, 90.0, 100.0, 95.0, 10.0)
     _feed_c1_c2(eng2, c1_inv, c2, Bar(28800, 96.0, 97.0, 95.0, 96.0, 1.0))
     assert eng2.state == "IDLE"
-    assert eng2.summary()["Rejected_C1_Range"] == 1
+    assert eng2.summary()["Rejected_C1_Range"] == 0
 
 
 def test_active_in_trade_immunity_on_narrow_c1():
@@ -921,3 +921,262 @@ def test_ltf_mss_backward_compat_and_cli_wiring(monkeypatch, tmp_path):
     assert cfg_seen.ltf_swing_lookback == 5
     assert isinstance(eng_seen, CRT3CandleEngine)
     assert eng_seen.ltf_swing_lookback == 5
+
+
+def test_flat_bar_guard_silent_no_c1_rejection():
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        min_c1_range_bps=30.0,
+        min_rr=1.0,
+        zero_friction=True,
+    )
+    # 1. Flat C1 (high == low)
+    eng1 = CRT3CandleEngine(cfg)
+    c1_flat = Bar(0, 2000.0, 2000.0, 2000.0, 2000.0, 0.0)
+    c2_ok = Bar(14400, 2000.0, 2010.0, 1995.0, 2000.0, 10.0)
+    _feed_c1_c2(eng1, c1_flat, c2_ok, Bar(28800, 2000.0, 2001.0, 1999.0, 2000.0, 1.0))
+    assert eng1.state == "IDLE"
+    assert eng1.summary()["Rejected_C1_Range"] == 0
+
+    # 2. Flat C2 (high == low) with valid C1
+    eng2 = CRT3CandleEngine(cfg)
+    c1_ok = Bar(0, 2000.0, 2020.0, 1980.0, 2005.0, 10.0)
+    c2_flat = Bar(14400, 2005.0, 2005.0, 2005.0, 2005.0, 0.0)
+    _feed_c1_c2(eng2, c1_ok, c2_flat, Bar(28800, 2005.0, 2006.0, 2004.0, 2005.0, 1.0))
+    assert eng2.state == "IDLE"
+    assert eng2.summary()["Rejected_C1_Range"] == 0
+
+    # 3. C1 open == 0.0 -> silent return, zero division avoided
+    eng3 = CRT3CandleEngine(cfg)
+    c1_zero_open = Bar(0, 0.0, 2020.0, 1980.0, 2005.0, 10.0)
+    _feed_c1_c2(eng3, c1_zero_open, c2_ok, Bar(28800, 2000.0, 2001.0, 1999.0, 2000.0, 1.0))
+    assert eng3.state == "IDLE"
+    assert eng3.summary()["Rejected_C1_Range"] == 0
+
+
+def test_filter_order_non_sweep_vs_valid_sweep_c1_range():
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        min_c1_range_bps=30.0,
+        min_rr=1.0,
+        zero_friction=True,
+    )
+    # Narrow C1: (10010 - 9995) / 10000 * 10000 = 15 bps < 30 bps
+    c1_narrow = Bar(0, 10000.0, 10010.0, 9995.0, 10005.0, 10.0)
+
+    # 1. Non-sweep C2 (inside bar) -> Rejected_C1_Range must stay 0
+    eng_inside = CRT3CandleEngine(cfg)
+    c2_inside = Bar(14400, 10002.0, 10008.0, 9998.0, 10004.0, 10.0)
+    _feed_c1_c2(eng_inside, c1_narrow, c2_inside, Bar(28800, 10004.0, 10005.0, 10003.0, 10004.0, 1.0))
+    assert eng_inside.summary()["Rejected_C1_Range"] == 0
+
+    # 2. Outer whipsaw C2 (swept both high & low) -> Rejected_C1_Range must stay 0
+    eng_whipsaw = CRT3CandleEngine(cfg)
+    c2_whipsaw = Bar(14400, 10002.0, 10020.0, 9985.0, 10004.0, 10.0)
+    _feed_c1_c2(eng_whipsaw, c1_narrow, c2_whipsaw, Bar(28800, 10004.0, 10005.0, 10003.0, 10004.0, 1.0))
+    assert eng_whipsaw.summary()["Rejected_C1_Range"] == 0
+
+    # 3. C2 closed outside C1 -> Rejected_C1_Range must stay 0
+    eng_out = CRT3CandleEngine(cfg)
+    c2_outside = Bar(14400, 10002.0, 10020.0, 10000.0, 10012.0, 10.0)
+    _feed_c1_c2(eng_out, c1_narrow, c2_outside, Bar(28800, 10012.0, 10013.0, 10011.0, 10012.0, 1.0))
+    assert eng_out.summary()["Rejected_C1_Range"] == 0
+
+    # 4. Valid CRT sweep paired with narrow C1 -> increments Rejected_C1_Range == 1
+    eng_valid = CRT3CandleEngine(cfg)
+    c2_valid = Bar(14400, 10005.0, 10020.0, 10000.0, 10006.0, 10.0)
+    _feed_c1_c2(eng_valid, c1_narrow, c2_valid, Bar(28800, 10006.0, 10007.0, 10005.0, 10006.0, 1.0))
+    assert eng_valid.summary()["Rejected_C1_Range"] == 1
+
+
+def test_sl_bounds_filtering_min_max_and_validation():
+    with pytest.raises(ValueError, match="max_sl_points must be >= min_sl_points"):
+        CRTConfig(crt_model="v2_3candle", entry_mode="c3_open", min_sl_points=10.0, max_sl_points=5.0)
+
+    c1 = Bar(0, 100.0, 200.0, 100.0, 150.0, 10.0)  # C1_eq = 150.0
+
+    # min_sl_points=3.5 rejects 2.0 pt SL (entry=190, SL=192 -> dist=2.0 < 3.5)
+    cfg_min = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        min_sl_points=3.5,
+        min_rr=1.0,
+        tp_mode="static_tp1",
+        zero_friction=True,
+    )
+    eng_rej = CRT3CandleEngine(cfg_min)
+    c2_2pt = Bar(14400, 190.0, 201.5, 188.0, 199.5, 10.0)
+    _feed_c1_c2(eng_rej, c1, c2_2pt, Bar(28800, 199.5, 199.8, 199.0, 199.2, 1.0))
+    assert eng_rej.state == "IDLE"
+    assert eng_rej.summary()["Trades"] == 0
+    assert eng_rej.summary()["Rejected_SL_Bounds"] == 1
+
+    # min_sl_points=3.5 executes 4.0 pt SL (c2 high=202, c3_open=198 -> dist=4.0 >= 3.5, RR=(198-150)/4=12.0)
+    eng_pass = CRT3CandleEngine(cfg_min)
+    c2_4pt = Bar(14400, 190.0, 202.0, 188.0, 198.0, 10.0)
+    _feed_c1_c2(eng_pass, c1, c2_4pt, Bar(28800, 198.0, 199.0, 197.0, 198.0, 1.0))
+    assert eng_pass.state == "IN_TRADE"
+    assert eng_pass.summary()["Rejected_SL_Bounds"] == 0
+    eng_pass.step(Bar(28860, 198.0, 199.0, 149.0, 150.0, 1.0), AggregatorStepResult())
+    assert eng_pass.summary()["Trades"] == 1
+    assert eng_pass.summary()["Rejected_SL_Bounds"] == 0
+
+    # max_sl_points=15.0 rejects 18.0 pt SL (c2 high=208, c3_open=190 -> dist=18.0 > 15.0)
+    cfg_max = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        max_sl_points=15.0,
+        min_rr=1.0,
+        tp_mode="static_tp1",
+        zero_friction=True,
+    )
+    eng_max = CRT3CandleEngine(cfg_max)
+    c2_18pt = Bar(14400, 188.0, 208.0, 185.0, 190.0, 10.0)
+    _feed_c1_c2(eng_max, c1, c2_18pt, Bar(28800, 190.0, 191.0, 189.0, 190.0, 1.0))
+    assert eng_max.state == "IDLE"
+    assert eng_max.summary()["Trades"] == 0
+    assert eng_max.summary()["Rejected_SL_Bounds"] == 1
+
+
+def test_session_filter_at_m5_mss_trigger_time():
+    # DAY = 2024-01-01 00:00:00 UTC (exact multiple of 86400)
+    day = 1704067200
+    t_c1 = day + 4 * 3600
+    t_c2 = day + 8 * 3600
+    t_c3 = day + 12 * 3600  # 12:00 UTC (outside NY 13:30-16:30 UTC)
+
+    closed = []
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="ltf_mss",
+        session_filter="ny",
+        sl_buffer_pts=1.0,
+        min_rr=1.0,
+        tp_mode="static_tp1",
+        zero_friction=True,
+    )
+    eng = CRT3CandleEngine(cfg, on_trade_close=closed.append)
+    c1 = Bar(t_c1, 120.0, 200.0, 100.0, 180.0, 10.0)
+    c2_bull = Bar(t_c2, 120.0, 125.0, 80.0, 110.0, 10.0)
+
+    # C3 opens at 12:00 UTC (outside NY) -> arms WAITING_LTF_MSS
+    _feed_c1_c2(eng, c1, c2_bull, Bar(t_c3, 110.0, 112.0, 105.0, 111.0, 1.0))
+    assert eng.state == "WAITING_LTF_MSS"
+
+    # 12:00..12:04 M5 bar 0
+    for off in (60, 120, 180, 240):
+        eng.step(Bar(t_c3 + off, 111.0, 112.0, 105.0, 111.0, 1.0), AggregatorStepResult())
+    # 12:05..12:09 M5 bar 1 (peak high 116.0, manip low 102.0)
+    for off, h, l in [(300, 112.0, 102.0), (360, 116.0, 104.0), (420, 115.0, 110.0), (480, 114.0, 111.0), (540, 114.0, 111.0)]:
+        eng.step(Bar(t_c3 + off, 111.0, h, l, 113.0, 1.0), AggregatorStepResult())
+    # 12:10..12:14 M5 bar 2 (high 114.0 < 116.0 -> confirms M5 fractal high 116.0)
+    for off in (600, 660, 720, 780, 840):
+        eng.step(Bar(t_c3 + off, 113.0, 114.0, 106.0, 113.0, 1.0), AggregatorStepResult())
+    assert eng.m5_aggregator.last_fractal_high == pytest.approx(116.0)
+
+    # 12:15..12:19 M5 bar 3 (stays below 116.0)
+    for off in (900, 960, 1020, 1080, 1140):
+        eng.step(Bar(t_c3 + off, 113.0, 115.0, 112.0, 114.0, 1.0), AggregatorStepResult())
+
+    # 12:20..12:24 M5 bar 4 closes at 117.0 > 116.0 (MSS outside NY) -> suppressed, keeps WAITING_LTF_MSS
+    for off in (1200, 1260, 1320, 1380, 1440):
+        eng.step(Bar(t_c3 + off, 114.0, 118.0, 113.0, 117.0, 1.0), AggregatorStepResult())
+    assert eng.state == "WAITING_LTF_MSS"
+    assert eng.summary()["Trades"] == 0
+
+    # Later inside NY: 13:45..13:49, 13:50..13:54 (fractal high 115.5), 13:55..13:59 confirm fractal 115.5
+    t_1345 = day + 13 * 3600 + 45 * 60
+    for i in range(5):
+        eng.step(Bar(t_1345 + i * 60, 113.0, 114.0, 111.0, 112.0, 1.0), AggregatorStepResult())
+    for i in range(5):
+        eng.step(Bar(t_1345 + 300 + i * 60, 112.0, 115.5, 111.0, 114.0, 1.0), AggregatorStepResult())
+    for i in range(5):
+        eng.step(Bar(t_1345 + 600 + i * 60, 114.0, 114.0, 112.0, 113.0, 1.0), AggregatorStepResult())
+    assert eng.state == "WAITING_LTF_MSS"
+    assert eng.m5_aggregator.last_fractal_high == pytest.approx(115.5)
+
+    # 14:00..14:04 M5 bar closes at 117.0 > 115.5 (inside NY) -> arms PENDING_LTF_OPEN
+    t_1400 = day + 14 * 3600
+    for i in range(5):
+        eng.step(Bar(t_1400 + i * 60, 113.0, 118.0, 112.5, 117.0, 1.0), AggregatorStepResult())
+    assert eng.state == "PENDING_LTF_OPEN"
+
+    # Next M1 bar (14:05 UTC) fills trade, then hits TP1=150.0
+    eng.step(Bar(t_1400 + 300, 117.0, 118.0, 116.0, 117.5, 1.0), AggregatorStepResult())
+    assert eng.state == "IN_TRADE"
+    assert eng._entry_price == pytest.approx(117.0)
+    eng.step(Bar(t_1400 + 360, 117.5, 151.0, 117.0, 150.0, 1.0), AggregatorStepResult())
+    assert eng.state == "IDLE"
+    assert len(closed) == 1
+    assert eng.summary()["Trades"] == 1
+
+
+def test_cli_sl_bounds_wiring(monkeypatch, tmp_path):
+    import csv
+    import backtest
+
+    cli_path = str(Path(__file__).resolve().parent.parent / "backtest.py")
+    help_res = subprocess.run([sys.executable, cli_path, "--help"], capture_output=True, text=True)
+    assert help_res.returncode == 0
+    assert "--min-sl-points" in help_res.stdout
+    assert "--max-sl-points" in help_res.stdout
+
+    captured = {}
+
+    def fake_run_backtest(**kwargs):
+        captured.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(backtest, "run_backtest", fake_run_backtest)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "backtest.py",
+            "--data",
+            "dummy.parquet",
+            "--min-sl-points",
+            "3.5",
+            "--max-sl-points",
+            "20.0",
+        ],
+    )
+    backtest.main()
+    assert captured["min_sl_points"] == pytest.approx(3.5)
+    assert captured["max_sl_points"] == pytest.approx(20.0)
+
+    monkeypatch.undo()
+    seen_engines = []
+    real_factory = backtest.create_crt_engine
+
+    def capture_engine(cfg, on_trade_close=None):
+        eng = real_factory(cfg, on_trade_close=on_trade_close)
+        seen_engines.append((cfg, eng))
+        return eng
+
+    summary_csv = str(tmp_path / "summary_sl_bounds.csv")
+    monkeypatch.setattr(backtest, "stream_m1_parquet", lambda path, batch_size=32768: iter(()))
+    monkeypatch.setattr(backtest, "create_crt_engine", capture_engine)
+    res = backtest.run_backtest(
+        data="dummy.parquet",
+        crt_model="v2_3candle",
+        entry_mode="ltf_mss",
+        min_sl_points=3.5,
+        max_sl_points=20.0,
+        trades_out=str(tmp_path / "trades_sl.csv"),
+        summary_out=summary_csv,
+        show_ui=False,
+    )
+    assert len(seen_engines) == 1
+    cfg_seen, eng_seen = seen_engines[0]
+    assert cfg_seen.min_sl_points == pytest.approx(3.5)
+    assert cfg_seen.max_sl_points == pytest.approx(20.0)
+    assert eng_seen.min_sl_points == pytest.approx(3.5)
+    assert eng_seen.max_sl_points == pytest.approx(20.0)
+    assert res["Rejected_SL_Bounds"] == 0
+
+    with open(summary_csv, "r", encoding="utf-8") as f:
+        headers = next(csv.reader(f))
+    assert "Rejected_SL_Bounds" in headers
