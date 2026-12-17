@@ -49,6 +49,8 @@ class CRTConfig:
     min_sl_points: float = 0.0
     max_sl_points: float = 0.0
     max_leverage: float = 0.0
+    min_sl_bps: float = 0.0
+    min_tp_bps: float = 0.0
     ablation_random_entry: bool = False
     ablation_seed: int = 42
     ablation_prob: float = 0.05
@@ -61,6 +63,10 @@ class CRTConfig:
         if self.crt_model not in ("v1_mss", "v2_3candle"):
             raise ValueError(
                 f"Invalid crt_model: {self.crt_model!r}. Must be 'v1_mss' or 'v2_3candle'."
+            )
+        if self.ablation_random_entry and self.crt_model != "v2_3candle":
+            raise ValueError(
+                "Ablation random entry is only supported on v2 engine. Run with --crt-model v2_3candle"
             )
         if self.entry_mode not in ("market", "retrace_50", "c3_open", "wick_oez", "ltf_mss"):
             raise ValueError(
@@ -88,6 +94,10 @@ class CRTConfig:
             raise ValueError("max_sl_points must be >= 0.0")
         if self.max_sl_points > 0.0 and self.max_sl_points < self.min_sl_points:
             raise ValueError("max_sl_points must be >= min_sl_points")
+        if self.min_sl_bps < 0.0:
+            raise ValueError("min_sl_bps must be >= 0.0")
+        if self.min_tp_bps < 0.0:
+            raise ValueError("min_tp_bps must be >= 0.0")
         if self.max_leverage < 0.0:
             raise ValueError("max_leverage must be >= 0.0")
         if not (0.0 < self.ablation_prob <= 1.0):
@@ -156,6 +166,8 @@ class _BaseStreamingCRTEngine:
         "min_sl_points",
         "max_sl_points",
         "rejected_sl_bounds_count",
+        "rejected_min_sl_bps_count",
+        "rejected_min_tp_bps_count",
         "max_leverage",
         "clamped_max_leverage_count",
         "_active_risk_usd",
@@ -209,10 +221,11 @@ class _BaseStreamingCRTEngine:
         self.min_sl_points: float = cfg.min_sl_points
         self.max_sl_points: float = cfg.max_sl_points
         self.rejected_sl_bounds_count: int = 0
+        self.rejected_min_sl_bps_count: int = 0
+        self.rejected_min_tp_bps_count: int = 0
         self.max_leverage: float = cfg.max_leverage
         self.clamped_max_leverage_count: int = 0
         self._active_risk_usd: float = cfg.risk_per_trade_usd
-
         self._pending_side: Optional[str] = None
         self._pending_sl: float = 0.0
         self._pending_tp1: float = 0.0
@@ -469,6 +482,8 @@ class _BaseStreamingCRTEngine:
                 "Rejected_C1_Range": 0,
                 "Rejected_HTF_Trend": 0,
                 "Rejected_SL_Bounds": self.rejected_sl_bounds_count,
+                "Rejected_Min_SL_Bps": self.rejected_min_sl_bps_count,
+                "Rejected_Min_TP_Bps": self.rejected_min_tp_bps_count,
                 "Clamped_Max_Leverage": self.clamped_max_leverage_count,
                 "Win_Rate%": win_rate,
                 "Gross_PnL": self._gross_pnl,
@@ -491,6 +506,21 @@ class _BaseStreamingCRTEngine:
         if self.max_sl_points > 0.0 and sl_dist > self.max_sl_points:
             self.rejected_sl_bounds_count += 1
             return False
+        return True
+
+    def _check_bps_gates(self, entry_price: float, sl_dist: float, tp_dist: float) -> bool:
+        if entry_price <= 0.0:
+            return True
+        if self.cfg.min_sl_bps > 0.0:
+            sl_bps = (sl_dist / entry_price) * 10000.0
+            if sl_bps < self.cfg.min_sl_bps:
+                self.rejected_min_sl_bps_count += 1
+                return False
+        if self.cfg.min_tp_bps > 0.0:
+            tp_bps = (tp_dist / entry_price) * 10000.0
+            if tp_bps < self.cfg.min_tp_bps:
+                self.rejected_min_tp_bps_count += 1
+                return False
         return True
 
 
@@ -593,6 +623,11 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
             self._clear_pending()
             return
 
+        tp_dist = abs(tp1 - entry)
+        if not self._check_bps_gates(entry, sl_dist, tp_dist):
+            self._clear_pending()
+            return
+
         effective_rr = self._effective_rr(side, entry, sl_dist, tp1, tp2)
         if effective_rr < self.cfg.min_rr:
             self.rejected_rr_count += 1
@@ -624,6 +659,11 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
             sl_dist = self.limit_price - self._pending_sl
 
         if sl_dist <= 0.0:
+            self._clear_pending()
+            return
+
+        tp_dist = abs(self._pending_tp1 - self.limit_price)
+        if not self._check_bps_gates(self.limit_price, sl_dist, tp_dist):
             self._clear_pending()
             return
 
@@ -684,6 +724,11 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
             self._clear_pending()
             return
         if not self._check_sl_bounds(sl_dist):
+            self._clear_pending()
+            return
+
+        tp_dist = abs(tp1 - limit_price)
+        if not self._check_bps_gates(limit_price, sl_dist, tp_dist):
             self._clear_pending()
             return
 
@@ -1061,6 +1106,10 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         if not self._check_sl_bounds(sl_dist):
             return
 
+        tp_dist = abs(tp1 - entry_ref)
+        if not self._check_bps_gates(entry_ref, sl_dist, tp_dist):
+            return
+
         geom_ok = (sl < entry_ref < tp1 < tp2) if side == "LONG" else (sl > entry_ref > tp1 > tp2)
         if not geom_ok:
             if (side == "LONG" and entry_ref >= tp1) or (side == "SHORT" and entry_ref <= tp1):
@@ -1217,6 +1266,11 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self._clear_pending()
             return
 
+        tp_dist = abs(tp1 - entry)
+        if not self._check_bps_gates(entry, sl_dist, tp_dist):
+            self._clear_pending()
+            return
+
         geom_ok = (sl < entry < tp1 < tp2) if side == "LONG" else (sl > entry > tp1 > tp2)
         if not geom_ok:
             self._clear_pending()
@@ -1261,6 +1315,11 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         # 2. Fill at exact OEZ price; never credit TP on the fill bar itself
         sl_dist = abs(self.limit_price - self._pending_sl)
         if sl_dist <= 1e-12:
+            self._clear_pending()
+            return
+
+        tp_dist = abs(self._pending_tp1 - self.limit_price)
+        if not self._check_bps_gates(self.limit_price, sl_dist, tp_dist):
             self._clear_pending()
             return
 

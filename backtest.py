@@ -126,6 +126,8 @@ def run_backtest(
     min_sl_points: float = 0.0,
     max_sl_points: float = 0.0,
     max_leverage: float = 0.0,
+    min_sl_bps: float = 0.0,
+    min_tp_bps: float = 0.0,
     ablation_random_entry: bool = False,
     ablation_seed: int = 42,
     ablation_prob: float = 0.05,
@@ -188,6 +190,8 @@ def run_backtest(
         min_sl_points=min_sl_points,
         max_sl_points=max_sl_points,
         max_leverage=max_leverage,
+        min_sl_bps=min_sl_bps,
+        min_tp_bps=min_tp_bps,
         ablation_random_entry=ablation_random_entry,
         ablation_seed=ablation_seed,
         ablation_prob=ablation_prob,
@@ -254,7 +258,7 @@ def run_backtest(
     with open(summary_out, "w", newline="", encoding="utf-8") as sf:
         sw = csv.writer(sf)
         sw.writerow([
-            "Symbol", "Bars_Processed", "Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Clamped_Max_Leverage", "Win_Rate%",
+            "Symbol", "Bars_Processed", "Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Win_Rate%",
             "Gross_PnL", "Net_PnL", "Profit_Factor", "Expectancy_R",
             "Max_DD%", "Max_Breakeven_Fee_bps", "Peak_RSS_MB", "Elapsed_Sec",
         ])
@@ -266,6 +270,8 @@ def run_backtest(
             summary.get("Rejected_C1_Range", 0),
             summary.get("Rejected_HTF_Trend", 0),
             summary.get("Rejected_SL_Bounds", 0),
+            summary.get("Rejected_Min_SL_Bps", 0),
+            summary.get("Rejected_Min_TP_Bps", 0),
             summary.get("Clamped_Max_Leverage", 0),
             f"{summary['Win_Rate%']:.2f}",
             f"{summary['Gross_PnL']:.2f}",
@@ -291,6 +297,8 @@ def run_backtest(
         table.add_row("Rejected C1 Range", str(summary.get("Rejected_C1_Range", 0)))
         table.add_row("Rejected HTF Trend", str(summary.get("Rejected_HTF_Trend", 0)))
         table.add_row("Rejected SL Bounds", str(summary.get("Rejected_SL_Bounds", 0)))
+        table.add_row("Rejected Min SL Bps", str(summary.get("Rejected_Min_SL_Bps", 0)))
+        table.add_row("Rejected Min TP Bps", str(summary.get("Rejected_Min_TP_Bps", 0)))
         table.add_row("Clamped Max Leverage", str(summary.get("Clamped_Max_Leverage", 0)))
         table.add_row("Win Rate", f"{summary['Win_Rate%']:.2f}%")
         table.add_row("Gross PnL", f"${summary['Gross_PnL']:,.2f}")
@@ -347,6 +355,8 @@ def main() -> None:
     parser.add_argument("--min-sl-points", type=float, default=0.0, help="Minimum allowed SL distance in price points (0=unbounded)")
     parser.add_argument("--max-sl-points", type=float, default=0.0, help="Maximum allowed SL distance in price points (0=unbounded)")
     parser.add_argument("--max-leverage", type=float, default=0.0)
+    parser.add_argument("--min-sl-bps", type=float, default=0.0, help="Minimum SL distance in basis points (0=unbounded)")
+    parser.add_argument("--min-tp-bps", type=float, default=0.0, help="Minimum TP1 distance in basis points (0=unbounded)")
     parser.add_argument("--ablation-random-entry", action="store_true")
     parser.add_argument("--ablation-seed", type=int, default=42)
     parser.add_argument("--ablation-prob", type=float, default=0.05)
@@ -394,6 +404,8 @@ def main() -> None:
         min_sl_points=args.min_sl_points,
         max_sl_points=args.max_sl_points,
         max_leverage=args.max_leverage,
+        min_sl_bps=args.min_sl_bps,
+        min_tp_bps=args.min_tp_bps,
         ablation_random_entry=args.ablation_random_entry,
         ablation_seed=args.ablation_seed,
         ablation_prob=args.ablation_prob,
