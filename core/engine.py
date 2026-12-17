@@ -84,6 +84,10 @@ class CRTConfig:
             raise ValueError(
                 f"Invalid min_c1_range_bps: {self.min_c1_range_bps!r}. Must be >= 0.0."
             )
+        if self.fractal_bars not in (3, 5):
+            raise ValueError("fractal_bars must be 3 or 5")
+        if self.atr_period <= 0:
+            raise ValueError("atr_period must be > 0")
         if self.htf_ema_period <= 0:
             raise ValueError("htf_ema_period must be > 0")
         if self.ltf_swing_lookback < 2:
@@ -102,9 +106,94 @@ class CRTConfig:
             raise ValueError("max_leverage must be >= 0.0")
         if not (0.0 < self.ablation_prob <= 1.0):
             raise ValueError("ablation_prob must be in (0.0, 1.0]")
+        if self.tp_mode not in ("partial_50_be", "static_tp1", "static_tp2"):
+            raise ValueError(
+                f"Invalid tp_mode: {self.tp_mode!r}. "
+                "Must be 'partial_50_be', 'static_tp1', or 'static_tp2'."
+            )
+        self._validate_applicable_options()
         if self.zero_friction:
             self.fee_bps_per_side = 0.0
             self.slippage_bps_per_side = 0.0
+
+    def _validate_applicable_options(self) -> None:
+        """Fail loudly when a non-default option would be silently ignored.
+
+        Applicability is determined by the active model (and, for a few
+        options, by whether the feature that consumes them is enabled).
+        Options left at their defaults are always accepted, so CLI runs
+        that forward every flag with default values keep working.
+        """
+
+        def inapplicable(name: str, value: object, applies_to: str) -> None:
+            raise ValueError(
+                f"Option {name}={value!r} is not applicable to "
+                f"crt_model={self.crt_model!r} (entry_mode={self.entry_mode!r}); "
+                f"it only applies to {applies_to}. "
+                "Remove it or switch models instead of running with it ignored."
+            )
+
+        if self.crt_model == "v2_3candle":
+            # V1 MSS displacement / fractal options have no consumer in v2.
+            if self.fractal_bars != 3:
+                inapplicable("fractal_bars", self.fractal_bars, "v1_mss")
+            if self.min_body_ratio != 0.55:
+                inapplicable("min_body_ratio", self.min_body_ratio, "v1_mss")
+            if self.min_atr_mult != 1.0:
+                inapplicable("min_atr_mult", self.min_atr_mult, "v1_mss")
+            if self.atr_period != 14:
+                inapplicable("atr_period", self.atr_period, "v1_mss")
+        else:
+            # V2 3-candle options have no consumer in v1.
+            if self.min_c1_range_bps != 0.0:
+                inapplicable("min_c1_range_bps", self.min_c1_range_bps, "v2_3candle")
+            if self.htf_trend_filter:
+                inapplicable("htf_trend_filter", self.htf_trend_filter, "v2_3candle")
+            if self.htf_ema_period != 120:
+                inapplicable("htf_ema_period", self.htf_ema_period, "v2_3candle")
+
+        if self.htf_ema_period != 120 and not self.htf_trend_filter:
+            inapplicable(
+                "htf_ema_period",
+                self.htf_ema_period,
+                "v2_3candle with htf_trend_filter=True",
+            )
+        if self.ablation_random_entry and self.min_c1_range_bps != 0.0:
+            # Random-entry ablation bypasses C1/C2 evaluation entirely.
+            inapplicable(
+                "min_c1_range_bps",
+                self.min_c1_range_bps,
+                "v2_3candle without ablation_random_entry",
+            )
+        if self.ltf_swing_lookback != 5 and not self.ablation_random_entry:
+            # Baseline MSS uses fixed 3-bar M5 fractals; the lookback only
+            # sizes the random-entry ablation stop window.
+            inapplicable(
+                "ltf_swing_lookback",
+                self.ltf_swing_lookback,
+                "v2_3candle with ablation_random_entry=True",
+            )
+        if self.zero_friction and (
+            self.fee_bps_per_side != 2.0 or self.slippage_bps_per_side != 0.5
+        ):
+            inapplicable(
+                "fee_bps_per_side/slippage_bps_per_side",
+                (self.fee_bps_per_side, self.slippage_bps_per_side),
+                "runs without zero_friction=True",
+            )
+        if not self.ablation_random_entry:
+            if self.ablation_seed != 42:
+                inapplicable(
+                    "ablation_seed",
+                    self.ablation_seed,
+                    "v2_3candle with ablation_random_entry=True",
+                )
+            if self.ablation_prob != 0.05:
+                inapplicable(
+                    "ablation_prob",
+                    self.ablation_prob,
+                    "v2_3candle with ablation_random_entry=True",
+                )
 
 
 @dataclass(slots=True)
@@ -122,9 +211,13 @@ class ClosedTradeRecord:
     gross_pnl: float
     net_pnl: float
     exit_reason: str
+    # r_multiple is net of roundtrip friction; gross is kept for diagnosis.
     r_multiple: float
     planned_rr: float = 0.0
     tp1_hit: bool = False
+    gross_r_multiple: float = 0.0
+    mae_r: float = 0.0
+    mfe_r: float = 0.0
 
 
 class CausalFractalTracker:
@@ -195,13 +288,22 @@ class _BaseStreamingCRTEngine:
         "_trade_notional",
         "_realized_gross",
         "_realized_net",
+        "_mae_net_pnl",
+        "_mfe_net_pnl",
+        "_worst_mae_r",
         "_trades_count",
         "_wins_count",
+        "_gross_wins_count",
+        "_eof_closed_count",
         "_gross_pnl",
         "_net_pnl",
         "_gross_profit",
         "_gross_loss",
+        "_net_profit",
+        "_net_loss",
         "_total_r",
+        "_total_gross_r",
+        "_total_entry_notional",
         "_total_roundtrip_notional",
         "_current_equity",
         "_peak_equity",
@@ -251,14 +353,23 @@ class _BaseStreamingCRTEngine:
         self._trade_notional: float = 0.0
         self._realized_gross: float = 0.0
         self._realized_net: float = 0.0
+        self._mae_net_pnl: float = 0.0
+        self._mfe_net_pnl: float = 0.0
+        self._worst_mae_r: float = 0.0
 
         self._trades_count: int = 0
         self._wins_count: int = 0
+        self._gross_wins_count: int = 0
+        self._eof_closed_count: int = 0
         self._gross_pnl: float = 0.0
         self._net_pnl: float = 0.0
         self._gross_profit: float = 0.0
         self._gross_loss: float = 0.0
+        self._net_profit: float = 0.0
+        self._net_loss: float = 0.0
         self._total_r: float = 0.0
+        self._total_gross_r: float = 0.0
+        self._total_entry_notional: float = 0.0
         self._total_roundtrip_notional: float = 0.0
         self._current_equity: float = cfg.initial_equity
         self._peak_equity: float = cfg.initial_equity
@@ -328,14 +439,92 @@ class _BaseStreamingCRTEngine:
         self._trade_notional = entry_notional
         self._realized_gross = 0.0
         self._realized_net = 0.0
+        self._mae_net_pnl = 0.0
+        self._mfe_net_pnl = 0.0
 
         self.state = "IN_TRADE"
         self._pending_side = None
+
+    def _record_equity(self, equity: float) -> None:
+        if equity > self._peak_equity:
+            self._peak_equity = equity
+        if self._peak_equity > 0.0:
+            dd = ((self._peak_equity - equity) / self._peak_equity) * 100.0
+            if dd > self._max_dd_pct:
+                self._max_dd_pct = dd
+
+    def _net_pnl_at_price(self, price: float) -> float:
+        """Total trade net PnL if the remaining qty exited at ``price``.
+
+        Includes already-realized partial PnL, entry/exit slippage, and
+        entry/exit fees, mirroring ``_close_partial`` without mutating state.
+        """
+        if self._side is None or self._initial_qty <= 0.0:
+            return self._realized_net
+        f_rate = 0.0 if self.cfg.zero_friction else self.cfg.fee_bps_per_side / 10000.0
+        s_rate = 0.0 if self.cfg.zero_friction else self.cfg.slippage_bps_per_side / 10000.0
+        qty = self._remaining_qty
+        if self._side == "LONG":
+            fill_exit = price * (1.0 - s_rate)
+            pnl_net = (fill_exit - self._fill_entry) * qty
+        else:
+            fill_exit = price * (1.0 + s_rate)
+            pnl_net = (self._fill_entry - fill_exit) * qty
+        alloc_entry_fee = self._entry_fee * (qty / self._initial_qty)
+        exit_fee = qty * price * f_rate
+        return self._realized_net + pnl_net - alloc_entry_fee - exit_fee
+
+    def _update_intra_trade_equity(self, m1_bar: Bar) -> None:
+        """Track MAE/MFE and mark-to-market drawdown on every M1 bar.
+
+        The adverse price is capped at the active stop (the position would
+        have exited there), and the favorable price at the next target, so
+        excursion never credits or debits prices beyond the exit logic.
+        """
+        if self.state != "IN_TRADE" or self._side is None:
+            return
+        if self._side == "LONG":
+            adverse = max(m1_bar.low, self._active_sl)
+            target = self._tp2 if (self._tp1_taken or self.cfg.tp_mode == "static_tp2") else self._tp1
+            favorable = min(m1_bar.high, target)
+        else:
+            adverse = min(m1_bar.high, self._active_sl)
+            target = self._tp2 if (self._tp1_taken or self.cfg.tp_mode == "static_tp2") else self._tp1
+            favorable = max(m1_bar.low, target)
+
+        adverse_net = self._net_pnl_at_price(adverse)
+        favorable_net = self._net_pnl_at_price(favorable)
+        if adverse_net < self._mae_net_pnl:
+            self._mae_net_pnl = adverse_net
+        if favorable_net > self._mfe_net_pnl:
+            self._mfe_net_pnl = favorable_net
+        # Favorable excursion can raise the equity peak; adverse excursion
+        # is what drawdown is measured against. Bar-close mark is included
+        # via the adverse/favorable envelope of the same bar.
+        self._record_equity(self._current_equity + favorable_net)
+        self._record_equity(self._current_equity + adverse_net)
+
+    def finalize_eof(self, exit_price: float, exit_ts: int) -> bool:
+        """Close any open trade at end-of-data; clear pending state.
+
+        Returns True when an open trade was force-closed (exit reason
+        ``EOF``) so it is never silently dropped from the metrics.
+        """
+        if self.state == "IN_TRADE" and self._side is not None:
+            if exit_price <= 0.0:
+                raise ValueError("EOF exit_price must be > 0")
+            self._eof_closed_count += 1
+            self._close_portion(exit_price, self._remaining_qty, "EOF", exit_ts)
+            return True
+        if self.state != "IDLE":
+            self._clear_pending()
+        return False
 
     def _resolve_m1(self, m1_bar: Bar) -> None:
         if self._just_hit_tp1:
             self._just_hit_tp1 = False
 
+        self._update_intra_trade_equity(m1_bar)
         side = self._side
         qty = self._remaining_qty
 
@@ -395,27 +584,53 @@ class _BaseStreamingCRTEngine:
     def _close_portion(self, exit_price: float, close_qty: float, reason: str, exit_ts: int) -> None:
         self._close_partial(exit_price, close_qty)
 
+        # Headline R is net of roundtrip friction; gross R is diagnostic.
         trade_r = (
+            self._realized_net / self._active_risk_usd
+            if self._active_risk_usd > 0.0
+            else 0.0
+        )
+        gross_trade_r = (
             self._realized_gross / self._active_risk_usd
             if self._active_risk_usd > 0.0
             else 0.0
         )
+        if self._realized_net < self._mae_net_pnl:
+            self._mae_net_pnl = self._realized_net
+        if self._realized_net > self._mfe_net_pnl:
+            self._mfe_net_pnl = self._realized_net
+        mae_r = (
+            self._mae_net_pnl / self._active_risk_usd
+            if self._active_risk_usd > 0.0
+            else 0.0
+        )
+        mfe_r = (
+            self._mfe_net_pnl / self._active_risk_usd
+            if self._active_risk_usd > 0.0
+            else 0.0
+        )
+        if mae_r < self._worst_mae_r:
+            self._worst_mae_r = mae_r
+
         self._trades_count += 1
         self._gross_pnl += self._realized_gross
         self._net_pnl += self._realized_net
-        if self._realized_gross > 0:
+        if self._realized_net > 0:
             self._wins_count += 1
+            self._net_profit += self._realized_net
+        elif self._realized_net < 0:
+            self._net_loss += abs(self._realized_net)
+        if self._realized_gross > 0:
+            self._gross_wins_count += 1
             self._gross_profit += self._realized_gross
         elif self._realized_gross < 0:
             self._gross_loss += abs(self._realized_gross)
         self._total_r += trade_r
+        self._total_gross_r += gross_trade_r
+        self._total_entry_notional += self._entry_notional
         self._total_roundtrip_notional += self._trade_notional
         self._current_equity += self._realized_net
-        if self._current_equity > self._peak_equity:
-            self._peak_equity = self._current_equity
-        dd = ((self._peak_equity - self._current_equity) / self._peak_equity) * 100.0
-        if dd > self._max_dd_pct:
-            self._max_dd_pct = dd
+        self._record_equity(self._current_equity)
 
         rec = ClosedTradeRecord(
             trade_id=self._trade_id,
@@ -434,6 +649,9 @@ class _BaseStreamingCRTEngine:
             r_multiple=trade_r,
             planned_rr=self._planned_rr,
             tp1_hit=self._tp1_taken,
+            gross_r_multiple=gross_trade_r,
+            mae_r=mae_r,
+            mfe_r=mfe_r,
         )
         if self.on_trade_close is not None:
             self.on_trade_close(rec)
@@ -454,30 +672,36 @@ class _BaseStreamingCRTEngine:
         return False
 
     def summary(self) -> SummaryDict:
-        win_rate = (
-            (self._wins_count / self._trades_count * 100.0)
-            if self._trades_count > 0
-            else 0.0
-        )
-        if self._gross_loss > 0:
-            profit_factor = self._gross_profit / self._gross_loss
-        elif self._gross_profit > 0:
-            profit_factor = float("inf")
-        else:
-            profit_factor = 0.0
-        expectancy_r = (
-            (self._total_r / self._trades_count)
-            if self._trades_count > 0
-            else 0.0
-        )
-        be_fee_bps = (
+        # Headline metrics are net of roundtrip friction. Gross variants are
+        # reported alongside, explicitly labelled, for diagnosis only.
+        def _win_rate(wins: int) -> float:
+            return (wins / self._trades_count * 100.0) if self._trades_count > 0 else 0.0
+
+        def _profit_factor(profit: float, loss: float) -> float:
+            if loss > 0:
+                return profit / loss
+            return float("inf") if profit > 0 else 0.0
+
+        def _expectancy(total_r: float) -> float:
+            return (total_r / self._trades_count) if self._trades_count > 0 else 0.0
+
+        # Breakeven friction budget: per side is charged on entry+exit
+        # notional; roundtrip is the same budget relative to entry notional.
+        be_fee_per_side_bps = (
             (self._gross_pnl / self._total_roundtrip_notional * 10000.0)
             if self._total_roundtrip_notional > 0
+            else 0.0
+        )
+        be_fee_roundtrip_bps = (
+            (self._gross_pnl / self._total_entry_notional * 10000.0)
+            if self._total_entry_notional > 0
             else 0.0
         )
         return SummaryDict(
             {
                 "Trades": self._trades_count,
+                "Open_Trades": 1 if self.state == "IN_TRADE" else 0,
+                "EOF_Closed_Trades": self._eof_closed_count,
                 "Rejected_RR": self.rejected_rr_count,
                 "Rejected_C1_Range": 0,
                 "Rejected_HTF_Trend": 0,
@@ -485,13 +709,19 @@ class _BaseStreamingCRTEngine:
                 "Rejected_Min_SL_Bps": self.rejected_min_sl_bps_count,
                 "Rejected_Min_TP_Bps": self.rejected_min_tp_bps_count,
                 "Clamped_Max_Leverage": self.clamped_max_leverage_count,
-                "Win_Rate%": win_rate,
+                "Win_Rate%": _win_rate(self._wins_count),
+                "Gross_Win_Rate%": _win_rate(self._gross_wins_count),
                 "Gross_PnL": self._gross_pnl,
                 "Net_PnL": self._net_pnl,
-                "Profit_Factor": profit_factor,
-                "Expectancy_R": expectancy_r,
+                "Profit_Factor": _profit_factor(self._net_profit, self._net_loss),
+                "Gross_Profit_Factor": _profit_factor(self._gross_profit, self._gross_loss),
+                "Expectancy_R": _expectancy(self._total_r),
+                "Gross_Expectancy_R": _expectancy(self._total_gross_r),
                 "Max_DD%": self._max_dd_pct,
-                "Max_Breakeven_Fee_bps": be_fee_bps,
+                "Worst_MAE_R": self._worst_mae_r,
+                "Max_Breakeven_Fee_bps": be_fee_per_side_bps,
+                "Max_Breakeven_Fee_Per_Side_bps": be_fee_per_side_bps,
+                "Max_Breakeven_Roundtrip_bps": be_fee_roundtrip_bps,
             }
         )
 
@@ -1285,6 +1515,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         # 3. Fill & Pessimistic Fill-Bar SL Check (never credit TP on fill bar)
         self._open_trade(side, entry, sl, tp1, tp2, sl_dist, rr_tp1, m1_bar.ts_open)
         if self.state == "IN_TRADE":
+            self._update_intra_trade_equity(m1_bar)
             sl_hit = (m1_bar.low <= self._active_sl) if side == "LONG" else (m1_bar.high >= self._active_sl)
             if sl_hit:
                 self._close_portion(self._active_sl, self._remaining_qty, "SL", m1_bar.ts_open)

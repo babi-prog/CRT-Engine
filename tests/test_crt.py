@@ -89,6 +89,7 @@ def test_e2e_synthetic_multiday_parquet_and_csv_schemas(tmp_path):
         "Trade_ID", "Symbol", "Side", "Entry_TS", "Exit_TS",
         "Entry_Price", "Exit_Price", "SL_Price", "TP1_Price", "TP2_Price",
         "Planned_RR", "TP1_Hit", "Exit_Reason", "Gross_PnL", "Net_PnL", "R_Multiple",
+        "Gross_R_Multiple", "MAE_R", "MFE_R",
     ]
     with open(zero_trades, "r", encoding="utf-8") as f:
         reader = csv.reader(f)
@@ -96,9 +97,11 @@ def test_e2e_synthetic_multiday_parquet_and_csv_schemas(tmp_path):
         assert headers == expected_trade_headers
 
     expected_summary_headers = [
-        "Symbol", "Bars_Processed", "Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Win_Rate%",
-        "Gross_PnL", "Net_PnL", "Profit_Factor", "Expectancy_R",
-        "Max_DD%", "Max_Breakeven_Fee_bps", "Peak_RSS_MB", "Elapsed_Sec",
+        "Symbol", "Bars_Processed", "Trades", "EOF_Closed_Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Win_Rate%",
+        "Gross_Win_Rate%", "Gross_PnL", "Net_PnL", "Profit_Factor", "Gross_Profit_Factor",
+        "Expectancy_R", "Gross_Expectancy_R", "Max_DD%", "Worst_MAE_R",
+        "Max_Breakeven_Fee_Per_Side_bps", "Max_Breakeven_Roundtrip_bps",
+        "Peak_RSS_MB", "Elapsed_Sec",
     ]
     with open(zero_summary, "r", encoding="utf-8") as f:
         reader = csv.reader(f)

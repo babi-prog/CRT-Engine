@@ -139,35 +139,6 @@ def run_backtest(
     if summary_dir:
         os.makedirs(summary_dir, exist_ok=True)
 
-    trades_file = open(trades_out, "w", newline="", encoding="utf-8")
-    trades_writer = csv.writer(trades_file)
-    trades_writer.writerow([
-        "Trade_ID", "Symbol", "Side", "Entry_TS", "Exit_TS",
-        "Entry_Price", "Exit_Price", "SL_Price", "TP1_Price", "TP2_Price",
-        "Planned_RR", "TP1_Hit", "Exit_Reason", "Gross_PnL", "Net_PnL", "R_Multiple",
-    ])
-
-    def on_trade_close(rec: ClosedTradeRecord) -> None:
-        trades_writer.writerow([
-            rec.trade_id,
-            symbol,
-            rec.side,
-            rec.entry_ts,
-            rec.exit_ts,
-            f"{rec.entry_price:.5f}",
-            f"{rec.exit_price:.5f}",
-            f"{rec.sl:.5f}",
-            f"{rec.tp1:.5f}",
-            f"{rec.tp2:.5f}",
-            f"{rec.planned_rr:.2f}",
-            rec.tp1_hit,
-            rec.exit_reason,
-            f"{rec.gross_pnl:.2f}",
-            f"{rec.net_pnl:.2f}",
-            f"{rec.r_multiple:.2f}",
-        ])
-        trades_file.flush()
-
     cfg = CRTConfig(
         fractal_bars=fractal_bars,
         min_body_ratio=min_body_ratio,
@@ -197,11 +168,46 @@ def run_backtest(
         ablation_prob=ablation_prob,
     )
 
+    trades_file = open(trades_out, "w", newline="", encoding="utf-8")
+    trades_writer = csv.writer(trades_file)
+    trades_writer.writerow([
+        "Trade_ID", "Symbol", "Side", "Entry_TS", "Exit_TS",
+        "Entry_Price", "Exit_Price", "SL_Price", "TP1_Price", "TP2_Price",
+        "Planned_RR", "TP1_Hit", "Exit_Reason", "Gross_PnL", "Net_PnL", "R_Multiple",
+        "Gross_R_Multiple", "MAE_R", "MFE_R",
+    ])
+
+    def on_trade_close(rec: ClosedTradeRecord) -> None:
+        trades_writer.writerow([
+            rec.trade_id,
+            symbol,
+            rec.side,
+            rec.entry_ts,
+            rec.exit_ts,
+            f"{rec.entry_price:.5f}",
+            f"{rec.exit_price:.5f}",
+            f"{rec.sl:.5f}",
+            f"{rec.tp1:.5f}",
+            f"{rec.tp2:.5f}",
+            f"{rec.planned_rr:.2f}",
+            rec.tp1_hit,
+            rec.exit_reason,
+            f"{rec.gross_pnl:.2f}",
+            f"{rec.net_pnl:.2f}",
+            f"{rec.r_multiple:.2f}",
+            f"{rec.gross_r_multiple:.2f}",
+            f"{rec.mae_r:.2f}",
+            f"{rec.mfe_r:.2f}",
+        ])
+        trades_file.flush()
+
     agg = StreamingBarAggregator(ny_anchor_hour_offset=ny_anchor_offset)
     engine = create_crt_engine(cfg, on_trade_close=on_trade_close)
 
     t_start = time.time()
     bars_processed = 0
+    last_close = 0.0
+    last_ts = 0
 
     progress = None
     task_id = None
@@ -231,6 +237,8 @@ def run_backtest(
                 )
                 step_res = agg.step(bar)
                 engine.step(bar, step_res)
+                last_close = bar.close
+                last_ts = bar.ts_open
 
             bars_processed += n
             del ts_arr, o_arr, h_arr, l_arr, c_arr, v_arr
@@ -246,6 +254,13 @@ def run_backtest(
                     task_id,
                     description=f"[cyan]{symbol}[/] | Bars: {bars_processed:,} | {bps:.0f} bars/s | RSS: {curr_rss:.1f}MB (Peak: {pk_rss:.1f}MB)",
                 )
+
+        # End-of-data: flush incomplete aggregates without trading on them,
+        # and force-close any open trade at the last M1 close (reason EOF)
+        # while the trades file is still open for the close callback.
+        agg.flush()
+        if bars_processed > 0:
+            engine.finalize_eof(last_close, last_ts)
     finally:
         trades_file.close()
         if show_ui and progress:
@@ -258,14 +273,17 @@ def run_backtest(
     with open(summary_out, "w", newline="", encoding="utf-8") as sf:
         sw = csv.writer(sf)
         sw.writerow([
-            "Symbol", "Bars_Processed", "Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Win_Rate%",
-            "Gross_PnL", "Net_PnL", "Profit_Factor", "Expectancy_R",
-            "Max_DD%", "Max_Breakeven_Fee_bps", "Peak_RSS_MB", "Elapsed_Sec",
+            "Symbol", "Bars_Processed", "Trades", "EOF_Closed_Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Win_Rate%",
+            "Gross_Win_Rate%", "Gross_PnL", "Net_PnL", "Profit_Factor", "Gross_Profit_Factor",
+            "Expectancy_R", "Gross_Expectancy_R", "Max_DD%", "Worst_MAE_R",
+            "Max_Breakeven_Fee_Per_Side_bps", "Max_Breakeven_Roundtrip_bps",
+            "Peak_RSS_MB", "Elapsed_Sec",
         ])
         sw.writerow([
             symbol,
             bars_processed,
             summary["Trades"],
+            summary.get("EOF_Closed_Trades", 0),
             summary["Rejected_RR"],
             summary.get("Rejected_C1_Range", 0),
             summary.get("Rejected_HTF_Trend", 0),
@@ -274,12 +292,17 @@ def run_backtest(
             summary.get("Rejected_Min_TP_Bps", 0),
             summary.get("Clamped_Max_Leverage", 0),
             f"{summary['Win_Rate%']:.2f}",
+            f"{summary.get('Gross_Win_Rate%', 0.0):.2f}",
             f"{summary['Gross_PnL']:.2f}",
             f"{summary['Net_PnL']:.2f}",
             f"{summary['Profit_Factor']:.2f}",
+            f"{summary.get('Gross_Profit_Factor', 0.0):.2f}",
             f"{summary['Expectancy_R']:.2f}",
+            f"{summary.get('Gross_Expectancy_R', 0.0):.2f}",
             f"{summary['Max_DD%']:.2f}",
-            f"{summary['Max_Breakeven_Fee_bps']:.2f}",
+            f"{summary.get('Worst_MAE_R', 0.0):.2f}",
+            f"{summary['Max_Breakeven_Fee_Per_Side_bps']:.2f}",
+            f"{summary.get('Max_Breakeven_Roundtrip_bps', 0.0):.2f}",
             f"{peak_rss:.2f}",
             f"{elapsed:.2f}",
         ])
@@ -293,6 +316,7 @@ def run_backtest(
 
         table.add_row("Bars Processed", f"{bars_processed:,}")
         table.add_row("Trades", str(summary["Trades"]))
+        table.add_row("EOF Closed Trades", str(summary.get("EOF_Closed_Trades", 0)))
         table.add_row("Rejected R:R", str(summary["Rejected_RR"]))
         table.add_row("Rejected C1 Range", str(summary.get("Rejected_C1_Range", 0)))
         table.add_row("Rejected HTF Trend", str(summary.get("Rejected_HTF_Trend", 0)))
@@ -300,13 +324,18 @@ def run_backtest(
         table.add_row("Rejected Min SL Bps", str(summary.get("Rejected_Min_SL_Bps", 0)))
         table.add_row("Rejected Min TP Bps", str(summary.get("Rejected_Min_TP_Bps", 0)))
         table.add_row("Clamped Max Leverage", str(summary.get("Clamped_Max_Leverage", 0)))
-        table.add_row("Win Rate", f"{summary['Win_Rate%']:.2f}%")
+        table.add_row("Win Rate (net)", f"{summary['Win_Rate%']:.2f}%")
+        table.add_row("Win Rate (gross)", f"{summary.get('Gross_Win_Rate%', 0.0):.2f}%")
         table.add_row("Gross PnL", f"${summary['Gross_PnL']:,.2f}")
         table.add_row("Net PnL", f"${summary['Net_PnL']:,.2f}")
-        table.add_row("Profit Factor", f"{summary['Profit_Factor']:.2f}")
-        table.add_row("Expectancy R", f"{summary['Expectancy_R']:.2f}R")
+        table.add_row("Profit Factor (net)", f"{summary['Profit_Factor']:.2f}")
+        table.add_row("Profit Factor (gross)", f"{summary.get('Gross_Profit_Factor', 0.0):.2f}")
+        table.add_row("Expectancy R (net)", f"{summary['Expectancy_R']:.2f}R")
+        table.add_row("Expectancy R (gross)", f"{summary.get('Gross_Expectancy_R', 0.0):.2f}R")
         table.add_row("Max Drawdown", f"{summary['Max_DD%']:.2f}%")
-        table.add_row("Max Breakeven Fee", f"{summary['Max_Breakeven_Fee_bps']:.2f} bps")
+        table.add_row("Worst MAE", f"{summary.get('Worst_MAE_R', 0.0):.2f}R")
+        table.add_row("Max Breakeven Fee (per side)", f"{summary['Max_Breakeven_Fee_Per_Side_bps']:.2f} bps")
+        table.add_row("Max Breakeven Fee (roundtrip)", f"{summary.get('Max_Breakeven_Roundtrip_bps', 0.0):.2f} bps")
         table.add_row("Peak RSS", f"[{rss_style}]{peak_rss:.2f} MB[/{rss_style}]")
         table.add_row("Elapsed Time", f"{elapsed:.2f}s ({bars_processed / elapsed:.0f} bars/s)")
 
