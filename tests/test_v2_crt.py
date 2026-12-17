@@ -1180,3 +1180,403 @@ def test_cli_sl_bounds_wiring(monkeypatch, tmp_path):
     with open(summary_csv, "r", encoding="utf-8") as f:
         headers = next(csv.reader(f))
     assert "Rejected_SL_Bounds" in headers
+
+
+def test_max_leverage_clamp_and_honest_r_multiple():
+    c1 = Bar(0, 2490.0, 2501.0, 2480.0, 2500.0, 10.0)
+    c2 = Bar(14400, 2505.0, 2502.0, 2495.0, 2500.0, 10.0)
+    c3_open_m1 = Bar(28800, 2500.0, 2500.5, 2499.0, 2499.5, 1.0)
+
+    closed_v2 = []
+    cfg_v2 = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        initial_equity=10000.0,
+        risk_per_trade_usd=100.0,
+        max_leverage=5.0,
+        min_rr=1.0,
+        tp_mode="static_tp1",
+        zero_friction=True,
+    )
+    eng_v2 = CRT3CandleEngine(cfg_v2, on_trade_close=closed_v2.append)
+    _feed_c1_c2(eng_v2, c1, c2, c3_open_m1)
+    assert eng_v2.state == "IN_TRADE"
+    assert eng_v2._initial_qty == pytest.approx(20.0)
+    assert eng_v2._entry_notional == pytest.approx(50000.0)
+    assert eng_v2.summary()["Clamped_Max_Leverage"] == 1
+
+    eng_v2.step(Bar(28860, 2500.0, 2503.0, 2499.5, 2502.5, 1.0), AggregatorStepResult())
+    assert eng_v2.state == "IDLE"
+    assert len(closed_v2) == 1
+    assert closed_v2[0].qty == pytest.approx(20.0)
+    assert closed_v2[0].exit_reason == "SL"
+    assert closed_v2[0].net_pnl == pytest.approx(-40.0)
+    assert closed_v2[0].r_multiple == pytest.approx(-1.0)
+    assert eng_v2.summary()["Expectancy_R"] == pytest.approx(-1.0)
+
+    # Also verify V1 StreamingCRTState max_leverage clamp + honest R-multiple
+    from core.aggregator import HTFLevels
+
+    closed_v1 = []
+    cfg_v1 = CRTConfig(
+        crt_model="v1_mss",
+        entry_mode="market",
+        initial_equity=10000.0,
+        risk_per_trade_usd=100.0,
+        max_leverage=5.0,
+        min_rr=1.0,
+        tp_mode="static_tp1",
+        zero_friction=True,
+        min_body_ratio=0.5,
+        min_atr_mult=0.5,
+    )
+    eng_v1 = StreamingCRTState(cfg_v1, on_trade_close=closed_v1.append)
+    htf = HTFLevels(p4h_open_ts=0, p4h_high=2501.0, p4h_low=2480.0, p4h_eq=2490.5)
+    for ts, o, h, l, c in [
+        (0, 2496.0, 2497.0, 2495.0, 2496.0),
+        (300, 2496.0, 2498.0, 2494.0, 2496.0),
+        (600, 2496.0, 2497.0, 2495.0, 2496.0),
+        (900, 2496.0, 2497.5, 2495.5, 2496.0),
+    ]:
+        eng_v1.step(Bar(ts, o, h, l, c, 1.0), AggregatorStepResult(closed_5m=Bar(ts, o, h, l, c, 1.0), htf_levels=htf))
+    # 5m sweep bear + MSS close below fractal low=2494.0 with purge_extreme=2502.0
+    m5_mss = Bar(1200, 2501.0, 2502.0, 2492.0, 2493.0, 1.0)
+    eng_v1.step(m5_mss, AggregatorStepResult(closed_5m=m5_mss, htf_levels=htf))
+    assert eng_v1.state == "PENDING_ENTRY"
+    # Next 5m opens at 2500.0 -> sl=2502.0, sl_dist=2.0 -> qty_risk=50 -> clamped to 20.0
+    eng_v1.step(
+        Bar(1500, 2500.0, 2500.5, 2499.5, 2500.0, 1.0),
+        AggregatorStepResult(new_5m_opened=True, htf_levels=htf),
+    )
+    assert eng_v1.state == "IN_TRADE"
+    assert eng_v1._initial_qty == pytest.approx(20.0)
+    assert eng_v1.summary()["Clamped_Max_Leverage"] == 1
+    eng_v1.step(Bar(1560, 2500.0, 2503.0, 2499.5, 2502.5, 1.0), AggregatorStepResult(htf_levels=htf))
+    assert len(closed_v1) == 1
+    assert closed_v1[0].r_multiple == pytest.approx(-1.0)
+
+    # Zero/negative equity blocks entry cleanly
+    eng_zero_eq = CRT3CandleEngine(
+        CRTConfig(
+            crt_model="v2_3candle",
+            entry_mode="c3_open",
+            initial_equity=0.0,
+            max_leverage=5.0,
+            min_rr=1.0,
+            zero_friction=True,
+        )
+    )
+    _feed_c1_c2(eng_zero_eq, c1, c2, c3_open_m1)
+    assert eng_zero_eq.state == "IDLE"
+    assert eng_zero_eq.summary()["Trades"] == 0
+
+
+def test_max_leverage_disabled_parity():
+    c1 = Bar(0, 2490.0, 2501.0, 2480.0, 2500.0, 10.0)
+    c2 = Bar(14400, 2505.0, 2502.0, 2495.0, 2500.0, 10.0)
+    c3_open_m1 = Bar(28800, 2500.0, 2500.5, 2499.0, 2499.5, 1.0)
+
+    closed = []
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="c3_open",
+        initial_equity=10000.0,
+        risk_per_trade_usd=100.0,
+        max_leverage=0.0,
+        min_rr=1.0,
+        tp_mode="static_tp1",
+        zero_friction=True,
+    )
+    eng = CRT3CandleEngine(cfg, on_trade_close=closed.append)
+    _feed_c1_c2(eng, c1, c2, c3_open_m1)
+    assert eng.state == "IN_TRADE"
+    assert eng._initial_qty == pytest.approx(50.0)
+    assert eng.summary()["Clamped_Max_Leverage"] == 0
+
+    eng.step(Bar(28860, 2500.0, 2503.0, 2499.5, 2502.5, 1.0), AggregatorStepResult())
+    assert len(closed) == 1
+    assert closed[0].qty == pytest.approx(50.0)
+    assert closed[0].net_pnl == pytest.approx(-100.0)
+    assert closed[0].r_multiple == pytest.approx(-1.0)
+    assert eng.summary()["Clamped_Max_Leverage"] == 0
+
+
+def _run_ablation_stream(seed: int, prob: float = 1.0):
+    closed = []
+    cfg = CRTConfig(
+        crt_model="v2_3candle",
+        entry_mode="ltf_mss",
+        ltf_swing_lookback=5,
+        min_rr=1.0,
+        tp_mode="static_tp1",
+        zero_friction=True,
+        ablation_random_entry=True,
+        ablation_seed=seed,
+        ablation_prob=prob,
+    )
+    eng = CRT3CandleEngine(cfg, on_trade_close=closed.append)
+    c1 = Bar(0, 100.0, 200.0, 100.0, 150.0, 10.0)
+    c2 = Bar(14400, 150.0, 160.0, 140.0, 145.0, 10.0)
+    _feed_c1_c2(eng, c1, c2, Bar(28800, 145.0, 146.0, 144.0, 145.0, 1.0))
+
+    # Feed repeating 5m blocks inside C1 [100, 200] around 140..160 so both LONG and SHORT setups clear RR >= 1.0
+    t = 28800
+    for block in range(12):
+        base = 125.0 if (block % 2 == 0) else 175.0
+        for m in range(5):
+            ts = t + (block * 5 + m) * 60
+            bar = Bar(ts, base, base + 2.0, base - 2.0, base, 1.0)
+            step_res = AggregatorStepResult(
+                closed_5m=Bar(t + block * 300, base, base + 2.0, base - 2.0, base, 5.0)
+            ) if m == 4 else AggregatorStepResult()
+            eng.step(bar, step_res)
+        # Next M1 bar opens at base, then swings strongly to hit SL or TP1
+        fill_ts = t + (block * 5 + 5) * 60
+        if block % 2 == 0:
+            eng.step(Bar(fill_ts, base, base + 0.5, base - 0.5, base, 1.0), AggregatorStepResult())
+            eng.step(Bar(fill_ts + 60, base, 155.0, base - 0.5, 152.0, 1.0), AggregatorStepResult())
+        else:
+            eng.step(Bar(fill_ts, base, base + 0.5, base - 0.5, base, 1.0), AggregatorStepResult())
+            eng.step(Bar(fill_ts + 60, base, base + 0.5, 145.0, 148.0, 1.0), AggregatorStepResult())
+        t += 120
+    return eng.summary(), closed
+
+
+def test_ablation_random_entry_determinism():
+    sum_a, trades_a = _run_ablation_stream(seed=42, prob=1.0)
+    sum_b, trades_b = _run_ablation_stream(seed=42, prob=1.0)
+    sum_c, trades_c = _run_ablation_stream(seed=99, prob=1.0)
+
+    assert len(trades_a) > 0
+    assert sum_a["Trades"] == sum_b["Trades"] == len(trades_a)
+    assert [t.entry_ts for t in trades_a] == [t.entry_ts for t in trades_b]
+    assert [t.side for t in trades_a] == [t.side for t in trades_b]
+    assert sum_a["Net_PnL"] == pytest.approx(sum_b["Net_PnL"])
+    assert [t.side for t in trades_a] != [t.side for t in trades_c]
+
+
+def test_ablation_random_entry_filter_parity():
+    day = 1704067200
+    t_c1 = day + 4 * 3600
+    t_c2 = day + 8 * 3600
+    t_c3 = day + 12 * 3600  # 12:00 UTC (outside NY 13:30-16:30 UTC)
+    c1 = Bar(t_c1, 120.0, 200.0, 100.0, 150.0, 10.0)
+    c2 = Bar(t_c2, 150.0, 160.0, 140.0, 150.0, 10.0)
+
+    # 1. htf_trend_filter=True enforces causal EMA direction only (m5.close < ema=150 -> SHORT only)
+    closed_htf = []
+    eng_htf = CRT3CandleEngine(
+        CRTConfig(
+            crt_model="v2_3candle",
+            entry_mode="ltf_mss",
+            htf_trend_filter=True,
+            htf_ema_period=10,
+            min_rr=1.0,
+            tp_mode="static_tp1",
+            zero_friction=True,
+            ablation_random_entry=True,
+            ablation_seed=42,
+            ablation_prob=1.0,
+        ),
+        on_trade_close=closed_htf.append,
+    )
+    _feed_c1_c2(eng_htf, c1, c2, Bar(t_c3, 145.0, 146.0, 144.0, 145.0, 1.0))
+    assert eng_htf.htf_ema_val == pytest.approx(150.0)
+    # 5 M1 bars with close=170 > ema=150? Wait: above ema=150 -> LONG only!
+    # Check close=130 < ema=150 -> SHORT only; and close=170 > ema=150 -> LONG only
+    for i in range(5):
+        ts = t_c3 + i * 60
+        m5 = Bar(t_c3, 130.0, 132.0, 128.0, 130.0, 5.0)
+        eng_htf.step(
+            Bar(ts, 130.0, 132.0, 128.0, 130.0, 1.0),
+            AggregatorStepResult(closed_5m=m5) if i == 4 else AggregatorStepResult(),
+        )
+    # m5.close=130 < ema=150 -> SHORT, but entry=130 < tp1=150 fails SHORT geometry (sl > entry > tp1)
+    assert eng_htf.state == "PENDING_LTF_OPEN"
+    assert eng_htf._pending_side == "SHORT"
+    eng_htf.step(Bar(t_c3 + 300, 130.0, 131.0, 129.0, 130.0, 1.0), AggregatorStepResult())
+    assert eng_htf.state == "IDLE"  # rejected by SHORT geometry since 130 < 150
+
+    # Now m5.close=170 > ema=150 -> LONG only, rejected by LONG geometry (170 > 150) — try below ema with C1_eq=120 or above ema=150 with C1_eq=180
+    eng_long = CRT3CandleEngine(
+        CRTConfig(
+            crt_model="v2_3candle",
+            entry_mode="ltf_mss",
+            htf_trend_filter=True,
+            htf_ema_period=10,
+            min_rr=1.0,
+            tp_mode="static_tp1",
+            zero_friction=True,
+            ablation_random_entry=True,
+            ablation_seed=42,
+            ablation_prob=1.0,
+        )
+    )
+    c1_wide = Bar(t_c1, 100.0, 200.0, 100.0, 120.0, 10.0)  # c1_eq = 150, ema after c1 = 120
+    c2_wide = Bar(t_c2, 120.0, 140.0, 110.0, 120.0, 10.0)  # ema after c2 = 120
+    _feed_c1_c2(eng_long, c1_wide, c2_wide, Bar(t_c3, 130.0, 131.0, 129.0, 130.0, 1.0))
+    for i in range(5):
+        ts = t_c3 + i * 60
+        m5 = Bar(t_c3, 130.0, 132.0, 128.0, 130.0, 5.0)
+        eng_long.step(
+            Bar(ts, 130.0, 132.0, 128.0, 130.0, 1.0),
+            AggregatorStepResult(closed_5m=m5) if i == 4 else AggregatorStepResult(),
+        )
+    assert eng_long.state == "PENDING_LTF_OPEN"
+    assert eng_long._pending_side == "LONG"
+    eng_long.step(Bar(t_c3 + 300, 130.0, 131.0, 129.5, 130.5, 1.0), AggregatorStepResult())
+    assert eng_long.state == "IN_TRADE"
+    assert eng_long._side == "LONG"
+
+    # 2. session_filter="ny" suppresses 12:00 UTC triggers and allows 14:00 UTC triggers
+    eng_sess = CRT3CandleEngine(
+        CRTConfig(
+            crt_model="v2_3candle",
+            entry_mode="ltf_mss",
+            session_filter="ny",
+            min_rr=1.0,
+            zero_friction=True,
+            ablation_random_entry=True,
+            ablation_seed=42,
+            ablation_prob=1.0,
+        )
+    )
+    _feed_c1_c2(eng_sess, c1, c2, Bar(t_c3, 130.0, 131.0, 129.0, 130.0, 1.0))
+    for i in range(5):
+        ts = t_c3 + i * 60
+        m5 = Bar(t_c3, 130.0, 132.0, 128.0, 130.0, 5.0)
+        eng_sess.step(
+            Bar(ts, 130.0, 132.0, 128.0, 130.0, 1.0),
+            AggregatorStepResult(closed_5m=m5) if i == 4 else AggregatorStepResult(),
+        )
+    assert eng_sess.state == "IDLE"
+    assert eng_sess.summary()["Trades"] == 0
+
+    t_1400 = day + 14 * 3600
+    for i in range(5):
+        ts = t_1400 + i * 60
+        m5 = Bar(t_1400, 130.0, 132.0, 128.0, 130.0, 5.0)
+        eng_sess.step(
+            Bar(ts, 130.0, 132.0, 128.0, 130.0, 1.0),
+            AggregatorStepResult(closed_5m=m5) if i == 4 else AggregatorStepResult(),
+        )
+    assert eng_sess.state == "PENDING_LTF_OPEN"
+
+    # 3. min_sl_points rejects undersized stops under ablation_random_entry=True
+    eng_min_sl = CRT3CandleEngine(
+        CRTConfig(
+            crt_model="v2_3candle",
+            entry_mode="ltf_mss",
+            min_sl_points=5.0,
+            min_rr=1.0,
+            zero_friction=True,
+            ablation_random_entry=True,
+            ablation_seed=42,
+            ablation_prob=1.0,
+        )
+    )
+    _feed_c1_c2(eng_min_sl, c1, c2, Bar(t_c3, 130.0, 131.0, 129.0, 130.0, 1.0))
+    for i in range(5):
+        ts = t_c3 + i * 60
+        m5 = Bar(t_c3, 130.0, 131.0, 129.0, 130.0, 5.0)
+        eng_min_sl.step(
+            Bar(ts, 130.0, 131.0, 129.0, 130.0, 1.0),
+            AggregatorStepResult(closed_5m=m5) if i == 4 else AggregatorStepResult(),
+        )
+    assert eng_min_sl.state == "PENDING_LTF_OPEN"
+    eng_min_sl.step(Bar(t_c3 + 300, 130.0, 130.5, 129.5, 130.0, 1.0), AggregatorStepResult())
+    assert eng_min_sl.state == "IDLE"
+    assert eng_min_sl.summary()["Trades"] == 0
+    assert eng_min_sl.summary()["Rejected_SL_Bounds"] == 1
+
+
+def test_ablation_and_max_leverage_config_and_cli_validation(monkeypatch, tmp_path):
+    import csv
+    import backtest
+
+    with pytest.raises(ValueError, match="max_leverage must be >= 0.0"):
+        CRTConfig(max_leverage=-1.0)
+    with pytest.raises(ValueError, match="ablation_prob must be in"):
+        CRTConfig(ablation_prob=0.0)
+    with pytest.raises(ValueError, match="ablation_prob must be in"):
+        CRTConfig(ablation_prob=1.5)
+
+    cli_path = str(Path(__file__).resolve().parent.parent / "backtest.py")
+    help_res = subprocess.run([sys.executable, cli_path, "--help"], capture_output=True, text=True)
+    assert help_res.returncode == 0
+    assert "--max-leverage" in help_res.stdout
+    assert "--ablation-random-entry" in help_res.stdout
+    assert "--ablation-seed" in help_res.stdout
+    assert "--ablation-prob" in help_res.stdout
+
+    captured = {}
+
+    def fake_run_backtest(**kwargs):
+        captured.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(backtest, "run_backtest", fake_run_backtest)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "backtest.py",
+            "--data",
+            "dummy.parquet",
+            "--crt-model",
+            "v2_3candle",
+            "--entry-mode",
+            "ltf_mss",
+            "--max-leverage",
+            "10.0",
+            "--ablation-random-entry",
+            "--ablation-seed",
+            "77",
+            "--ablation-prob",
+            "0.1",
+        ],
+    )
+    backtest.main()
+    assert captured["max_leverage"] == pytest.approx(10.0)
+    assert captured["ablation_random_entry"] is True
+    assert captured["ablation_seed"] == 77
+    assert captured["ablation_prob"] == pytest.approx(0.1)
+
+    monkeypatch.undo()
+    seen_engines = []
+    real_factory = backtest.create_crt_engine
+
+    def capture_engine(cfg, on_trade_close=None):
+        eng = real_factory(cfg, on_trade_close=on_trade_close)
+        seen_engines.append((cfg, eng))
+        return eng
+
+    summary_csv = str(tmp_path / "summary_ablation.csv")
+    monkeypatch.setattr(backtest, "stream_m1_parquet", lambda path, batch_size=32768: iter(()))
+    monkeypatch.setattr(backtest, "create_crt_engine", capture_engine)
+    res = backtest.run_backtest(
+        data="dummy.parquet",
+        crt_model="v2_3candle",
+        entry_mode="ltf_mss",
+        max_leverage=10.0,
+        ablation_random_entry=True,
+        ablation_seed=77,
+        ablation_prob=0.1,
+        trades_out=str(tmp_path / "trades_ablation.csv"),
+        summary_out=summary_csv,
+        show_ui=False,
+    )
+    assert len(seen_engines) == 1
+    cfg_seen, eng_seen = seen_engines[0]
+    assert cfg_seen.max_leverage == pytest.approx(10.0)
+    assert cfg_seen.ablation_random_entry is True
+    assert cfg_seen.ablation_seed == 77
+    assert cfg_seen.ablation_prob == pytest.approx(0.1)
+    assert isinstance(eng_seen, CRT3CandleEngine)
+    assert eng_seen.max_leverage == pytest.approx(10.0)
+    assert eng_seen.ablation_random_entry is True
+    assert res["Clamped_Max_Leverage"] == 0
+
+    with open(summary_csv, "r", encoding="utf-8") as f:
+        headers = next(csv.reader(f))
+    assert "Clamped_Max_Leverage" in headers

@@ -1,6 +1,7 @@
 from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
+import random
 from typing import Callable, Optional
 
 from core.aggregator import (
@@ -47,6 +48,10 @@ class CRTConfig:
     ltf_swing_lookback: int = 5
     min_sl_points: float = 0.0
     max_sl_points: float = 0.0
+    max_leverage: float = 0.0
+    ablation_random_entry: bool = False
+    ablation_seed: int = 42
+    ablation_prob: float = 0.05
 
     def __post_init__(self) -> None:
         if self.session_filter not in ("all", "ny", "london_ny"):
@@ -83,6 +88,10 @@ class CRTConfig:
             raise ValueError("max_sl_points must be >= 0.0")
         if self.max_sl_points > 0.0 and self.max_sl_points < self.min_sl_points:
             raise ValueError("max_sl_points must be >= min_sl_points")
+        if self.max_leverage < 0.0:
+            raise ValueError("max_leverage must be >= 0.0")
+        if not (0.0 < self.ablation_prob <= 1.0):
+            raise ValueError("ablation_prob must be in (0.0, 1.0]")
         if self.zero_friction:
             self.fee_bps_per_side = 0.0
             self.slippage_bps_per_side = 0.0
@@ -147,6 +156,9 @@ class _BaseStreamingCRTEngine:
         "min_sl_points",
         "max_sl_points",
         "rejected_sl_bounds_count",
+        "max_leverage",
+        "clamped_max_leverage_count",
+        "_active_risk_usd",
         "_pending_side",
         "_pending_sl",
         "_pending_tp1",
@@ -197,6 +209,9 @@ class _BaseStreamingCRTEngine:
         self.min_sl_points: float = cfg.min_sl_points
         self.max_sl_points: float = cfg.max_sl_points
         self.rejected_sl_bounds_count: int = 0
+        self.max_leverage: float = cfg.max_leverage
+        self.clamped_max_leverage_count: int = 0
+        self._active_risk_usd: float = cfg.risk_per_trade_usd
 
         self._pending_side: Optional[str] = None
         self._pending_sl: float = 0.0
@@ -236,6 +251,10 @@ class _BaseStreamingCRTEngine:
         self._peak_equity: float = cfg.initial_equity
         self._max_dd_pct: float = 0.0
 
+    @property
+    def equity(self) -> float:
+        return self._current_equity
+
     def _clear_pending(self) -> None:
         self.state = "IDLE"
         self.limit_price = 0.0
@@ -257,6 +276,18 @@ class _BaseStreamingCRTEngine:
         entry_ts: int,
     ) -> None:
         qty = self.cfg.risk_per_trade_usd / sl_dist
+        active_risk = self.cfg.risk_per_trade_usd
+        if self.max_leverage > 0.0 and entry > 0.0:
+            current_eq = self._current_equity if self._current_equity > 0.0 else 0.0
+            max_qty = (current_eq * self.max_leverage) / entry
+            if max_qty <= 0.0:
+                self._clear_pending()
+                return
+            if qty > max_qty:
+                qty = max_qty
+                self.clamped_max_leverage_count += 1
+                active_risk = qty * sl_dist
+        self._active_risk_usd = active_risk
         f_rate = 0.0 if self.cfg.zero_friction else self.cfg.fee_bps_per_side / 10000.0
         s_rate = 0.0 if self.cfg.zero_friction else self.cfg.slippage_bps_per_side / 10000.0
 
@@ -351,7 +382,11 @@ class _BaseStreamingCRTEngine:
     def _close_portion(self, exit_price: float, close_qty: float, reason: str, exit_ts: int) -> None:
         self._close_partial(exit_price, close_qty)
 
-        trade_r = self._realized_gross / self.cfg.risk_per_trade_usd
+        trade_r = (
+            self._realized_gross / self._active_risk_usd
+            if self._active_risk_usd > 0.0
+            else 0.0
+        )
         self._trades_count += 1
         self._gross_pnl += self._realized_gross
         self._net_pnl += self._realized_net
@@ -434,6 +469,7 @@ class _BaseStreamingCRTEngine:
                 "Rejected_C1_Range": 0,
                 "Rejected_HTF_Trend": 0,
                 "Rejected_SL_Bounds": self.rejected_sl_bounds_count,
+                "Clamped_Max_Leverage": self.clamped_max_leverage_count,
                 "Win_Rate%": win_rate,
                 "Gross_PnL": self._gross_pnl,
                 "Net_PnL": self._net_pnl,
@@ -782,6 +818,11 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         "_manip_swing_low",
         "_manip_swing_high",
         "_mss_anchor_ts",
+        "ablation_random_entry",
+        "ablation_prob",
+        "_rng",
+        "_ltf_highs",
+        "_ltf_lows",
     )
 
     def __init__(
@@ -814,6 +855,11 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         self._manip_swing_low: float = 0.0
         self._manip_swing_high: float = 0.0
         self._mss_anchor_ts: int = 0
+        self.ablation_random_entry: bool = cfg.ablation_random_entry
+        self.ablation_prob: float = cfg.ablation_prob
+        self._rng = random.Random(cfg.ablation_seed) if self.ablation_random_entry else None
+        self._ltf_highs: deque[float] = deque(maxlen=self.ltf_swing_lookback)
+        self._ltf_lows: deque[float] = deque(maxlen=self.ltf_swing_lookback)
 
     def _clear_pending(self) -> None:
         super()._clear_pending()
@@ -858,7 +904,8 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         if step_res is None or m1_bar is None:
             return
 
-        is_ltf_mss = self.cfg.entry_mode == "ltf_mss"
+        is_ablation = self.ablation_random_entry
+        is_ltf_mss = self.cfg.entry_mode == "ltf_mss" and not is_ablation
 
         if step_res.closed_4h is not None:
             self._c1, self._c2 = self._c2, step_res.closed_4h
@@ -883,6 +930,9 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
                         self._resolve_m1(m1_bar)
                         if is_ltf_mss:
                             self._feed_m5(m1_bar)
+                        if is_ablation:
+                            self._ltf_highs.append(m1_bar.high)
+                            self._ltf_lows.append(m1_bar.low)
                         return
                     if self.state == "WAITING_LIMIT":
                         self._check_waiting_limit(m1_bar)
@@ -893,6 +943,9 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self._resolve_m1(m1_bar)
             if is_ltf_mss:
                 self._feed_m5(m1_bar)
+            if is_ablation:
+                self._ltf_highs.append(m1_bar.high)
+                self._ltf_lows.append(m1_bar.low)
             return
 
         # Priority 2: Pending entry execution at next M1 bar open
@@ -900,6 +953,9 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self._process_pending_ltf_open(m1_bar)
             if is_ltf_mss:
                 self._feed_m5(m1_bar)
+            if is_ablation:
+                self._ltf_highs.append(m1_bar.high)
+                self._ltf_lows.append(m1_bar.low)
             return
 
         if self.state == "WAITING_LIMIT":
@@ -915,10 +971,18 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         if is_ltf_mss:
             self._feed_m5(m1_bar)
 
+        if is_ablation:
+            self._ltf_highs.append(m1_bar.high)
+            self._ltf_lows.append(m1_bar.low)
+            if step_res.closed_5m is not None:
+                self._process_random_ablation_5m(step_res.closed_5m)
+
     update = step
     on_bar = step
 
     def _evaluate_c1_c2(self, m1_bar: Bar) -> None:
+        if self.ablation_random_entry:
+            return
         c1 = self._c1
         c2 = self._c2
         if c1 is None or c2 is None:
@@ -1075,6 +1139,50 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
                 self._pending_sl = self._manip_swing_high + self.cfg.sl_buffer_pts
                 self.state = "PENDING_LTF_OPEN"
 
+    def _process_random_ablation_5m(self, m5: Bar) -> None:
+        rng = self._rng
+        c1 = self._c1
+        if rng is None or c1 is None or c1.high <= c1.low:
+            return
+        if len(self._ltf_highs) < self.ltf_swing_lookback:
+            return
+        if not self._in_session(m5.ts_open):
+            return
+
+        if self.htf_trend_filter:
+            if self.htf_ema_val <= 0.0:
+                return
+            if m5.close > self.htf_ema_val:
+                side = "LONG"
+            elif m5.close < self.htf_ema_val:
+                side = "SHORT"
+            else:
+                return
+        else:
+            side = "LONG" if rng.random() < 0.5 else "SHORT"
+
+        if rng.random() >= self.ablation_prob:
+            return
+
+        c1_eq = (c1.high + c1.low) * 0.5
+        if side == "LONG":
+            sw_low = min(self._ltf_lows)
+            sl = sw_low - self.cfg.sl_buffer_pts
+            tp1 = c1_eq
+            tp2 = c1.high
+        else:
+            sw_high = max(self._ltf_highs)
+            sl = sw_high + self.cfg.sl_buffer_pts
+            tp1 = c1_eq
+            tp2 = c1.low
+
+        self._pending_side = side
+        self._pending_sl = sl
+        self._pending_tp1 = tp1
+        self._pending_tp2 = tp2
+        self._ltf_c2_extreme = 0.0
+        self.state = "PENDING_LTF_OPEN"
+
     def _process_pending_ltf_open(self, m1_bar: Bar) -> None:
         side = self._pending_side
         if side is None:
@@ -1092,11 +1200,11 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
 
         # 1. Pessimistic Open Invalidation BEFORE Fill
         if side == "LONG":
-            if entry <= sl or entry <= self._ltf_c2_extreme:
+            if entry <= sl or (not self.ablation_random_entry and entry <= self._ltf_c2_extreme):
                 self._clear_pending()
                 return
         else:
-            if entry >= sl or entry >= self._ltf_c2_extreme:
+            if entry >= sl or (not self.ablation_random_entry and entry >= self._ltf_c2_extreme):
                 self._clear_pending()
                 return
 
@@ -1122,9 +1230,10 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
 
         # 3. Fill & Pessimistic Fill-Bar SL Check (never credit TP on fill bar)
         self._open_trade(side, entry, sl, tp1, tp2, sl_dist, rr_tp1, m1_bar.ts_open)
-        sl_hit = (m1_bar.low <= self._active_sl) if side == "LONG" else (m1_bar.high >= self._active_sl)
-        if sl_hit:
-            self._close_portion(self._active_sl, self._remaining_qty, "SL", m1_bar.ts_open)
+        if self.state == "IN_TRADE":
+            sl_hit = (m1_bar.low <= self._active_sl) if side == "LONG" else (m1_bar.high >= self._active_sl)
+            if sl_hit:
+                self._close_portion(self._active_sl, self._remaining_qty, "SL", m1_bar.ts_open)
 
     def _check_waiting_limit(self, m1_bar: Bar) -> None:
         side = self._pending_side
