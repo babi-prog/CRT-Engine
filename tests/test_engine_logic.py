@@ -362,12 +362,15 @@ def test_retrace_50_expires_on_4h_rollover():
     assert engine.summary()["Trades"] == 0
 
 
-def test_retrace_50_cancels_on_sweep_extreme_break():
+def test_retrace_50_fill_then_sl_on_sweep_extreme_break():
     cfg = CRTConfig(min_rr=1.0, zero_friction=True, entry_mode="retrace_50")
     htf = HTFLevels(p4h_high=200.0, p4h_low=100.0, p4h_eq=150.0, p4h_open_ts=0)
 
-    # SHORT invalidated when m1_high >= sweep_extreme before fill (even if crossing limit_price)
-    eng_short = StreamingCRTState(cfg)
+    # Batch B entry-bar rule: the bar touches both limit (185) and the
+    # sweep extreme/SL (205), so it fills then stops out at the SL price
+    # (previously the setup was cancelled with no trade).
+    closed_short = []
+    eng_short = StreamingCRTState(cfg, on_trade_close=closed_short.append)
     eng_short.state = "WAITING_LIMIT"
     eng_short.purge_extreme = 205.0
     eng_short.limit_price = 185.0
@@ -381,9 +384,14 @@ def test_retrace_50_cancels_on_sweep_extreme_break():
     assert eng_short.limit_price == 0.0
     assert eng_short.purge_extreme is None
     assert eng_short._pending_side is None
+    assert eng_short.summary()["Trades"] == 1
+    assert closed_short[0].exit_reason == "SL"
+    assert closed_short[0].entry_price == pytest.approx(185.0)
+    assert closed_short[0].exit_price == pytest.approx(205.0)
 
-    # LONG invalidated when m1_low <= sweep_extreme before fill
-    eng_long = StreamingCRTState(cfg)
+    # LONG mirror: limit (115) and sweep extreme/SL (95) both touched
+    closed_long = []
+    eng_long = StreamingCRTState(cfg, on_trade_close=closed_long.append)
     eng_long.state = "WAITING_LIMIT"
     eng_long.purge_extreme = 95.0
     eng_long.limit_price = 115.0
@@ -397,6 +405,10 @@ def test_retrace_50_cancels_on_sweep_extreme_break():
     assert eng_long.limit_price == 0.0
     assert eng_long.purge_extreme is None
     assert eng_long._pending_side is None
+    assert eng_long.summary()["Trades"] == 1
+    assert closed_long[0].exit_reason == "SL"
+    assert closed_long[0].entry_price == pytest.approx(115.0)
+    assert closed_long[0].exit_price == pytest.approx(95.0)
 
 
 def test_cli_entry_mode_parsing_and_forwarding(monkeypatch, tmp_path):

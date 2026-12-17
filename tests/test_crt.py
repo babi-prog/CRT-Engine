@@ -58,7 +58,7 @@ def test_e2e_synthetic_multiday_parquet_and_csv_schemas(tmp_path):
     zero_summary = str(tmp_path / "zero_summary.csv")
     res_zero = run_backtest(
         data=parquet_path,
-        symbol="TEST",
+        symbol="GENERIC",
         zero_friction=True,
         min_rr=1.0,
         trades_out=zero_trades,
@@ -70,7 +70,7 @@ def test_e2e_synthetic_multiday_parquet_and_csv_schemas(tmp_path):
     live_summary = str(tmp_path / "live_summary.csv")
     res_live = run_backtest(
         data=parquet_path,
-        symbol="TEST",
+        symbol="GENERIC",
         zero_friction=False,
         fee_bps=2.0,
         slippage_bps=0.5,
@@ -87,7 +87,7 @@ def test_e2e_synthetic_multiday_parquet_and_csv_schemas(tmp_path):
 
     expected_trade_headers = [
         "Trade_ID", "Symbol", "Side", "Entry_TS", "Exit_TS",
-        "Entry_Price", "Exit_Price", "SL_Price", "TP1_Price", "TP2_Price",
+        "Entry_Price", "Exit_Price", "SL_Price", "TP1_Price", "TP2_Price", "Qty",
         "Planned_RR", "TP1_Hit", "Exit_Reason", "Gross_PnL", "Net_PnL", "R_Multiple",
         "Gross_R_Multiple", "MAE_R", "MFE_R",
     ]
@@ -97,7 +97,7 @@ def test_e2e_synthetic_multiday_parquet_and_csv_schemas(tmp_path):
         assert headers == expected_trade_headers
 
     expected_summary_headers = [
-        "Symbol", "Bars_Processed", "Trades", "EOF_Closed_Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Win_Rate%",
+        "Symbol", "Contract_Multiplier", "Tick_Size", "Lot_Step", "Min_Qty", "Bars_Processed", "Trades", "EOF_Closed_Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Rejected_Min_Qty", "Win_Rate%",
         "Gross_Win_Rate%", "Gross_PnL", "Net_PnL", "Profit_Factor", "Gross_Profit_Factor",
         "Expectancy_R", "Gross_Expectancy_R", "Max_DD%", "Worst_MAE_R",
         "Max_Breakeven_Fee_Per_Side_bps", "Max_Breakeven_Roundtrip_bps",

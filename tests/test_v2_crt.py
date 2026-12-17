@@ -152,13 +152,19 @@ def test_wick_oez_expiry_and_sl_cancel():
     assert eng_exp.state == "IDLE"
     assert eng_exp.summary()["Trades"] == 0
 
-    # 2. Cancel when SL breached before/during limit touch
-    eng_sl = CRT3CandleEngine(cfg)
+    # 2. Batch B entry-bar rule: bar touches both limit (90) and SL (80),
+    # so the limit fills and is pessimistically stopped out at the SL
+    # price on the same bar (previously the setup was cancelled).
+    closed_sl = []
+    eng_sl = CRT3CandleEngine(cfg, on_trade_close=closed_sl.append)
     _feed_c1_c2(eng_sl, c1, c2, Bar(28800, 110.0, 115.0, 105.0, 112.0, 1.0))
     assert eng_sl.state == "WAITING_LIMIT"
     eng_sl.step(Bar(28860, 105.0, 106.0, 79.0, 95.0, 1.0), AggregatorStepResult())
     assert eng_sl.state == "IDLE"
-    assert eng_sl.summary()["Trades"] == 0
+    assert eng_sl.summary()["Trades"] == 1
+    assert closed_sl[0].exit_reason == "SL"
+    assert closed_sl[0].entry_price == pytest.approx(90.0)
+    assert closed_sl[0].exit_price == pytest.approx(80.0)
 
 
 def test_tp1_rr_gate_rejects_even_if_tp2_meets_min_rr():
@@ -845,14 +851,17 @@ def test_ltf_mss_fill_bar_pessimistic_sl_and_config_validation():
     assert closed[0].exit_price == pytest.approx(101.0)
     assert closed[0].tp1_hit is False
 
-    # Fill bar without SL breach must NEVER credit TP on the fill bar itself
-    closed_no_tp = []
-    eng_no_tp = CRT3CandleEngine(cfg, on_trade_close=closed_no_tp.append)
-    _arm_m5_bull_mss(eng_no_tp, c1, c2_bull)
-    eng_no_tp.step(Bar(30000, 117.0, 210.0, 116.0, 205.0, 1.0), AggregatorStepResult())
-    assert eng_no_tp.state == "IN_TRADE"
-    assert eng_no_tp._tp1_taken is False
-    assert len(closed_no_tp) == 0
+    # Batch B entry-bar rule: ltf_mss fills at the bar open, so the
+    # position is live all bar and TP1 IS credited on the entry bar
+    # when the SL is untouched (previously SL-only on the fill bar).
+    closed_entry_tp = []
+    eng_entry_tp = CRT3CandleEngine(cfg, on_trade_close=closed_entry_tp.append)
+    _arm_m5_bull_mss(eng_entry_tp, c1, c2_bull)
+    eng_entry_tp.step(Bar(30000, 117.0, 210.0, 116.0, 205.0, 1.0), AggregatorStepResult())
+    assert eng_entry_tp.state == "IN_TRADE"
+    assert eng_entry_tp._tp1_taken is True
+    assert eng_entry_tp._active_sl == pytest.approx(117.0)
+    assert len(closed_entry_tp) == 0
 
 
 def test_ltf_mss_backward_compat_and_cli_wiring(monkeypatch, tmp_path):

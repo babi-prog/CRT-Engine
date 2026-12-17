@@ -1,6 +1,7 @@
 from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
+import math
 import random
 from typing import Callable, Optional
 
@@ -13,6 +14,7 @@ from core.aggregator import (
     _floor_m5_bucket,
     _is_m5_last_minute,
 )
+from core.instruments import get_instrument_spec
 
 
 class SummaryDict(dict):
@@ -27,6 +29,9 @@ class SummaryDict(dict):
 
 @dataclass(slots=True)
 class CRTConfig:
+    # Instrument contract spec key (see core.instruments). GENERIC is the
+    # explicit legacy $1/point spec with no tick/lot rounding.
+    symbol: str = "GENERIC"
     fractal_bars: int = 3
     min_body_ratio: float = 0.55
     min_atr_mult: float = 1.0
@@ -56,6 +61,9 @@ class CRTConfig:
     ablation_prob: float = 0.05
 
     def __post_init__(self) -> None:
+        # Normalize + validate the instrument symbol; unknown symbols fail
+        # loud here, before any output file is opened downstream.
+        self.symbol = get_instrument_spec(self.symbol).symbol
         if self.session_filter not in ("all", "ny", "london_ny"):
             raise ValueError(
                 f"Invalid session_filter: {self.session_filter!r}. Must be 'all', 'ny', or 'london_ny'."
@@ -263,6 +271,11 @@ class _BaseStreamingCRTEngine:
         "rejected_min_tp_bps_count",
         "max_leverage",
         "clamped_max_leverage_count",
+        "rejected_min_qty_count",
+        "_multiplier",
+        "_tick_size",
+        "_lot_step",
+        "_min_qty",
         "_active_risk_usd",
         "_pending_side",
         "_pending_sl",
@@ -327,6 +340,13 @@ class _BaseStreamingCRTEngine:
         self.rejected_min_tp_bps_count: int = 0
         self.max_leverage: float = cfg.max_leverage
         self.clamped_max_leverage_count: int = 0
+        self.rejected_min_qty_count: int = 0
+        # Resolve the instrument spec once; hot path reads scalars only.
+        _spec = get_instrument_spec(cfg.symbol)
+        self._multiplier: float = _spec.multiplier
+        self._tick_size: float = _spec.tick_size
+        self._lot_step: float = _spec.lot_step
+        self._min_qty: float = _spec.min_qty
         self._active_risk_usd: float = cfg.risk_per_trade_usd
         self._pending_side: Optional[str] = None
         self._pending_sl: float = 0.0
@@ -388,6 +408,25 @@ class _BaseStreamingCRTEngine:
         self._pending_tp2 = 0.0
         self._planned_rr = 0.0
 
+    def _quantize_to_tick(self, price: float, round_up: bool) -> float:
+        tick = self._tick_size
+        if tick <= 0.0:
+            return price
+        steps = price / tick
+        # Epsilon-safe: a price already on the grid must not move a tick
+        # because of binary floating-point dust.
+        if round_up:
+            quantized = math.ceil(steps - 1e-9) * tick
+        else:
+            quantized = math.floor(steps + 1e-9) * tick
+        return round(quantized, 10)
+
+    def _floor_to_lot_step(self, qty: float) -> float:
+        step = self._lot_step
+        if step <= 0.0:
+            return qty
+        return round(math.floor(qty / step + 1e-9) * step, 10)
+
     def _open_trade(
         self,
         side: str,
@@ -398,25 +437,58 @@ class _BaseStreamingCRTEngine:
         sl_dist: float,
         effective_rr: float,
         entry_ts: int,
-    ) -> None:
-        qty = self.cfg.risk_per_trade_usd / sl_dist
-        active_risk = self.cfg.risk_per_trade_usd
+    ) -> bool:
+        """Open a position with contract-realistic sizing.
+
+        Returns False (setup consumed, pending cleared) when tick
+        quantization breaks the geometry or the sized quantity falls
+        below the instrument minimum. Quantity, notional, and risk all
+        use the contract multiplier: risk_usd = qty * sl_dist * mult.
+        """
+        if self._tick_size > 0.0:
+            # SL rounds away from entry (never tighter than planned),
+            # TPs round toward entry (never farther than planned).
+            if side == "LONG":
+                sl = self._quantize_to_tick(sl, round_up=False)
+                tp1 = self._quantize_to_tick(tp1, round_up=False)
+                tp2 = self._quantize_to_tick(tp2, round_up=False)
+            else:
+                sl = self._quantize_to_tick(sl, round_up=True)
+                tp1 = self._quantize_to_tick(tp1, round_up=True)
+                tp2 = self._quantize_to_tick(tp2, round_up=True)
+            sl_dist = (entry - sl) if side == "LONG" else (sl - entry)
+
+        geom_ok = (
+            (sl < entry < tp1 and entry < tp2)
+            if side == "LONG"
+            else (sl > entry > tp1 and entry > tp2)
+        )
+        if sl_dist <= 1e-12 or (self._tick_size > 0.0 and not geom_ok):
+            self.rejected_rr_count += 1
+            self._clear_pending()
+            return False
+
+        qty = self.cfg.risk_per_trade_usd / (sl_dist * self._multiplier)
         if self.max_leverage > 0.0 and entry > 0.0:
             current_eq = self._current_equity if self._current_equity > 0.0 else 0.0
-            max_qty = (current_eq * self.max_leverage) / entry
-            if max_qty <= 0.0:
-                self._clear_pending()
-                return
+            max_qty = (current_eq * self.max_leverage) / (entry * self._multiplier)
             if qty > max_qty:
                 qty = max_qty
                 self.clamped_max_leverage_count += 1
-                active_risk = qty * sl_dist
-        self._active_risk_usd = active_risk
+        qty = self._floor_to_lot_step(qty)
+        if qty <= 0.0 or qty < self._min_qty - 1e-12:
+            self.rejected_min_qty_count += 1
+            self._clear_pending()
+            return False
+
+        # Actual risk after leverage clamp and lot rounding, so R
+        # multiples are measured against dollars truly at risk.
+        self._active_risk_usd = qty * sl_dist * self._multiplier
         f_rate = 0.0 if self.cfg.zero_friction else self.cfg.fee_bps_per_side / 10000.0
         s_rate = 0.0 if self.cfg.zero_friction else self.cfg.slippage_bps_per_side / 10000.0
 
         fill_entry = entry * (1.0 + s_rate) if side == "LONG" else entry * (1.0 - s_rate)
-        entry_notional = qty * entry
+        entry_notional = qty * entry * self._multiplier
         entry_fee = entry_notional * f_rate
 
         self._trade_id += 1
@@ -444,6 +516,7 @@ class _BaseStreamingCRTEngine:
 
         self.state = "IN_TRADE"
         self._pending_side = None
+        return True
 
     def _record_equity(self, equity: float) -> None:
         if equity > self._peak_equity:
@@ -466,12 +539,12 @@ class _BaseStreamingCRTEngine:
         qty = self._remaining_qty
         if self._side == "LONG":
             fill_exit = price * (1.0 - s_rate)
-            pnl_net = (fill_exit - self._fill_entry) * qty
+            pnl_net = (fill_exit - self._fill_entry) * qty * self._multiplier
         else:
             fill_exit = price * (1.0 + s_rate)
-            pnl_net = (self._fill_entry - fill_exit) * qty
+            pnl_net = (self._fill_entry - fill_exit) * qty * self._multiplier
         alloc_entry_fee = self._entry_fee * (qty / self._initial_qty)
-        exit_fee = qty * price * f_rate
+        exit_fee = qty * price * self._multiplier * f_rate
         return self._realized_net + pnl_net - alloc_entry_fee - exit_fee
 
     def _update_intra_trade_equity(self, m1_bar: Bar) -> None:
@@ -484,11 +557,13 @@ class _BaseStreamingCRTEngine:
         if self.state != "IN_TRADE" or self._side is None:
             return
         if self._side == "LONG":
-            adverse = max(m1_bar.low, self._active_sl)
+            # Cap at the stop, unless the bar gapped through it: then the
+            # exit (and the excursion) is the bar open, beyond -1R.
+            adverse = max(m1_bar.low, min(self._active_sl, m1_bar.open))
             target = self._tp2 if (self._tp1_taken or self.cfg.tp_mode == "static_tp2") else self._tp1
             favorable = min(m1_bar.high, target)
         else:
-            adverse = min(m1_bar.high, self._active_sl)
+            adverse = min(m1_bar.high, max(self._active_sl, m1_bar.open))
             target = self._tp2 if (self._tp1_taken or self.cfg.tp_mode == "static_tp2") else self._tp1
             favorable = max(m1_bar.low, target)
 
@@ -528,11 +603,16 @@ class _BaseStreamingCRTEngine:
         side = self._side
         qty = self._remaining_qty
 
-        # 1. Check SL FIRST (pessimistic)
+        # 1. Check SL FIRST (pessimistic). A bar that gaps through the
+        # stop fills at its open, not at the stop price: the stop was
+        # already breached before the bar traded.
         sl_hit = (m1_bar.low <= self._active_sl) if side == "LONG" else (m1_bar.high >= self._active_sl)
         if sl_hit:
-            exit_price = self._active_sl
-            reason = "BE" if (self._tp1_taken and exit_price == self._entry_price) else "SL"
+            if side == "LONG":
+                exit_price = min(self._active_sl, m1_bar.open)
+            else:
+                exit_price = max(self._active_sl, m1_bar.open)
+            reason = "BE" if (self._tp1_taken and self._active_sl == self._entry_price) else "SL"
             self._close_portion(exit_price, qty, reason, m1_bar.ts_open)
             return
 
@@ -544,7 +624,14 @@ class _BaseStreamingCRTEngine:
                     self._close_portion(self._tp1, qty, "TP1", m1_bar.ts_open)
                     return
                 elif self.cfg.tp_mode == "partial_50_be":
-                    close_qty = 0.5 * self._initial_qty
+                    close_qty = self._floor_to_lot_step(0.5 * self._initial_qty)
+                    if close_qty <= 0.0 or close_qty >= self._remaining_qty:
+                        # Indivisible position (e.g. 1 NQ contract): a
+                        # fractional partial is impossible, so TP1 closes
+                        # the full position instead.
+                        self._tp1_taken = True
+                        self._close_portion(self._tp1, self._remaining_qty, "TP1", m1_bar.ts_open)
+                        return
                     self._close_partial(self._tp1, close_qty)
                     self._active_sl = self._entry_price
                     self._tp1_taken = True
@@ -558,20 +645,57 @@ class _BaseStreamingCRTEngine:
                 self._close_portion(self._tp2, self._remaining_qty, "TP2", m1_bar.ts_open)
                 return
 
+    def _resolve_entry_bar(self, m1_bar: Bar, fill_at_open: bool) -> None:
+        """Consistent entry-bar evaluation across all entry modes.
+
+        Open fills (v1 market, v2 c3_open, v2 ltf_mss/ablation pending
+        open): the position is live for the whole bar, so the full
+        SL-before-TP resolution applies on the entry bar.
+
+        Limit fills (v1 retrace_50, v2 wick_oez): the fill happens
+        intrabar at the limit price, so only the stop is evaluated on
+        the fill bar -- a TP print may predate the fill and is never
+        credited. If the bar touched both limit and stop, the position
+        is pessimistically filled then stopped out at the stop price
+        (not the bar open: the position did not exist at the open, so
+        no gap-through fill applies). MAE on the fill bar is likewise
+        capped at the stop and no favorable excursion is credited.
+        """
+        if self.state != "IN_TRADE" or self._side is None:
+            return
+        if fill_at_open:
+            self._resolve_m1(m1_bar)
+            return
+
+        if self._side == "LONG":
+            adverse = max(m1_bar.low, self._active_sl)
+            sl_hit = m1_bar.low <= self._active_sl
+        else:
+            adverse = min(m1_bar.high, self._active_sl)
+            sl_hit = m1_bar.high >= self._active_sl
+        adverse_net = self._net_pnl_at_price(adverse)
+        if adverse_net < self._mae_net_pnl:
+            self._mae_net_pnl = adverse_net
+        self._record_equity(self._current_equity + adverse_net)
+        if sl_hit:
+            self._close_portion(
+                self._active_sl, self._remaining_qty, "SL", m1_bar.ts_open
+            )
+
     def _close_partial(self, exit_price: float, close_qty: float) -> None:
         f_rate = 0.0 if self.cfg.zero_friction else self.cfg.fee_bps_per_side / 10000.0
         s_rate = 0.0 if self.cfg.zero_friction else self.cfg.slippage_bps_per_side / 10000.0
 
         if self._side == "LONG":
             fill_exit = exit_price * (1.0 - s_rate)
-            pnl_gross = (exit_price - self._entry_price) * close_qty
-            pnl_net = (fill_exit - self._fill_entry) * close_qty
+            pnl_gross = (exit_price - self._entry_price) * close_qty * self._multiplier
+            pnl_net = (fill_exit - self._fill_entry) * close_qty * self._multiplier
         else:
             fill_exit = exit_price * (1.0 + s_rate)
-            pnl_gross = (self._entry_price - exit_price) * close_qty
-            pnl_net = (self._fill_entry - fill_exit) * close_qty
+            pnl_gross = (self._entry_price - exit_price) * close_qty * self._multiplier
+            pnl_net = (self._fill_entry - fill_exit) * close_qty * self._multiplier
 
-        exit_notional = close_qty * exit_price
+        exit_notional = close_qty * exit_price * self._multiplier
         exit_fee = exit_notional * f_rate
         alloc_entry_fee = self._entry_fee * (close_qty / self._initial_qty)
         pnl_net -= alloc_entry_fee + exit_fee
@@ -699,6 +823,11 @@ class _BaseStreamingCRTEngine:
         )
         return SummaryDict(
             {
+                "Symbol": self.cfg.symbol,
+                "Contract_Multiplier": self._multiplier,
+                "Tick_Size": self._tick_size,
+                "Lot_Step": self._lot_step,
+                "Min_Qty": self._min_qty,
                 "Trades": self._trades_count,
                 "Open_Trades": 1 if self.state == "IN_TRADE" else 0,
                 "EOF_Closed_Trades": self._eof_closed_count,
@@ -709,6 +838,7 @@ class _BaseStreamingCRTEngine:
                 "Rejected_Min_SL_Bps": self.rejected_min_sl_bps_count,
                 "Rejected_Min_TP_Bps": self.rejected_min_tp_bps_count,
                 "Clamped_Max_Leverage": self.clamped_max_leverage_count,
+                "Rejected_Min_Qty": self.rejected_min_qty_count,
                 "Win_Rate%": _win_rate(self._wins_count),
                 "Gross_Win_Rate%": _win_rate(self._gross_wins_count),
                 "Gross_PnL": self._gross_pnl,
@@ -809,7 +939,8 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
         elif self.state == "PENDING_ENTRY" and step_res.new_5m_opened:
             self._try_enter(m1_bar)
             if self.state == "IN_TRADE":
-                self._resolve_m1(m1_bar)
+                # Market fill at the bar open: full entry-bar resolution.
+                self._resolve_entry_bar(m1_bar, fill_at_open=True)
         elif self.state == "WAITING_LIMIT":
             self._check_waiting_limit(m1_bar)
 
@@ -874,19 +1005,20 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
 
         sweep_ext = self.purge_extreme if self.purge_extreme is not None else self._pending_sl
         if side == "SHORT":
-            if m1_bar.high >= sweep_ext:
-                self._clear_pending()
-                return
-            if m1_bar.high < self.limit_price:
-                return
+            limit_touched = m1_bar.high >= self.limit_price
+            sweep_breached = m1_bar.high >= sweep_ext
             sl_dist = self._pending_sl - self.limit_price
         else:
-            if m1_bar.low <= sweep_ext:
-                self._clear_pending()
-                return
-            if m1_bar.low > self.limit_price:
-                return
+            limit_touched = m1_bar.low <= self.limit_price
+            sweep_breached = m1_bar.low <= sweep_ext
             sl_dist = self.limit_price - self._pending_sl
+
+        if not limit_touched:
+            # Sweep-extreme invalidation cancels only when the limit did
+            # not fill on the same bar.
+            if sweep_breached:
+                self._clear_pending()
+            return
 
         if sl_dist <= 0.0:
             self._clear_pending()
@@ -900,7 +1032,7 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
         effective_rr = self._effective_rr(
             side, self.limit_price, sl_dist, self._pending_tp1, self._pending_tp2
         )
-        self._open_trade(
+        if self._open_trade(
             side,
             self.limit_price,
             self._pending_sl,
@@ -909,7 +1041,9 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
             sl_dist,
             effective_rr,
             m1_bar.ts_open,
-        )
+        ):
+            # Limit fill intrabar: SL-only evaluation on the fill bar.
+            self._resolve_entry_bar(m1_bar, fill_at_open=False)
 
     def _confirm_mss(
         self, side: str, m5: Bar, p4h_h: float, p4h_l: float, p4h_eq: float
@@ -1202,7 +1336,8 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
                 if self.state != "IN_TRADE":
                     self._evaluate_c1_c2(m1_bar)
                     if self.state == "IN_TRADE":
-                        self._resolve_m1(m1_bar)
+                        # c3_open fill at the bar open: full resolution.
+                        self._resolve_entry_bar(m1_bar, fill_at_open=True)
                         if is_ltf_mss:
                             self._feed_m5(m1_bar)
                         if is_ablation:
@@ -1512,13 +1647,10 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self._clear_pending()
             return
 
-        # 3. Fill & Pessimistic Fill-Bar SL Check (never credit TP on fill bar)
-        self._open_trade(side, entry, sl, tp1, tp2, sl_dist, rr_tp1, m1_bar.ts_open)
-        if self.state == "IN_TRADE":
-            self._update_intra_trade_equity(m1_bar)
-            sl_hit = (m1_bar.low <= self._active_sl) if side == "LONG" else (m1_bar.high >= self._active_sl)
-            if sl_hit:
-                self._close_portion(self._active_sl, self._remaining_qty, "SL", m1_bar.ts_open)
+        # 3. Fill at the bar open: the position is live for the whole
+        # bar, so full SL-before-TP entry-bar resolution applies.
+        if self._open_trade(side, entry, sl, tp1, tp2, sl_dist, rr_tp1, m1_bar.ts_open):
+            self._resolve_entry_bar(m1_bar, fill_at_open=True)
 
     def _check_waiting_limit(self, m1_bar: Bar) -> None:
         side = self._pending_side
@@ -1526,24 +1658,25 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self._clear_pending()
             return
 
-        # 1. Cancel on SL breach BEFORE limit fill check (pessimistic)
         if side == "SHORT":
-            if m1_bar.high >= self._pending_sl:
-                self._clear_pending()
-                return
-            if m1_bar.high < self.limit_price:
-                return
+            limit_touched = m1_bar.high >= self.limit_price
+            sl_touched = m1_bar.high >= self._pending_sl
         else:
-            if m1_bar.low <= self._pending_sl:
+            limit_touched = m1_bar.low <= self.limit_price
+            sl_touched = m1_bar.low <= self._pending_sl
+
+        if not limit_touched:
+            # SL breached without a limit fill: setup invalidated.
+            if sl_touched:
                 self._clear_pending()
-                return
-            if m1_bar.low > self.limit_price:
-                return
+            return
 
         if not self._in_session(m1_bar.ts_open):
             return
 
-        # 2. Fill at exact OEZ price; never credit TP on the fill bar itself
+        # Fill at exact OEZ price; SL-only evaluation on the fill bar
+        # (fill-then-stop if the bar touched both limit and stop, TP
+        # never credited on the fill bar).
         sl_dist = abs(self.limit_price - self._pending_sl)
         if sl_dist <= 1e-12:
             self._clear_pending()
@@ -1554,7 +1687,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self._clear_pending()
             return
 
-        self._open_trade(
+        if self._open_trade(
             side,
             self.limit_price,
             self._pending_sl,
@@ -1563,7 +1696,8 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             sl_dist,
             self._planned_rr,
             m1_bar.ts_open,
-        )
+        ):
+            self._resolve_entry_bar(m1_bar, fill_at_open=False)
 
 
 def create_crt_engine(

@@ -98,7 +98,7 @@ def stream_m1_parquet(
 
 def run_backtest(
     data: str,
-    symbol: str = "NAS100",
+    symbol: str = "GENERIC",
     batch_size: int = 32768,
     fractal_bars: int = 3,
     min_rr: float = 3.0,
@@ -140,6 +140,7 @@ def run_backtest(
         os.makedirs(summary_dir, exist_ok=True)
 
     cfg = CRTConfig(
+        symbol=symbol,
         fractal_bars=fractal_bars,
         min_body_ratio=min_body_ratio,
         min_atr_mult=min_atr_mult,
@@ -168,11 +169,15 @@ def run_backtest(
         ablation_prob=ablation_prob,
     )
 
+    # Normalized instrument symbol (unknown symbols already raised in
+    # CRTConfig, before the trades file is opened/truncated).
+    symbol = cfg.symbol
+
     trades_file = open(trades_out, "w", newline="", encoding="utf-8")
     trades_writer = csv.writer(trades_file)
     trades_writer.writerow([
         "Trade_ID", "Symbol", "Side", "Entry_TS", "Exit_TS",
-        "Entry_Price", "Exit_Price", "SL_Price", "TP1_Price", "TP2_Price",
+        "Entry_Price", "Exit_Price", "SL_Price", "TP1_Price", "TP2_Price", "Qty",
         "Planned_RR", "TP1_Hit", "Exit_Reason", "Gross_PnL", "Net_PnL", "R_Multiple",
         "Gross_R_Multiple", "MAE_R", "MFE_R",
     ])
@@ -189,6 +194,7 @@ def run_backtest(
             f"{rec.sl:.5f}",
             f"{rec.tp1:.5f}",
             f"{rec.tp2:.5f}",
+            f"{rec.qty:.10g}",
             f"{rec.planned_rr:.2f}",
             rec.tp1_hit,
             rec.exit_reason,
@@ -273,7 +279,7 @@ def run_backtest(
     with open(summary_out, "w", newline="", encoding="utf-8") as sf:
         sw = csv.writer(sf)
         sw.writerow([
-            "Symbol", "Bars_Processed", "Trades", "EOF_Closed_Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Win_Rate%",
+            "Symbol", "Contract_Multiplier", "Tick_Size", "Lot_Step", "Min_Qty", "Bars_Processed", "Trades", "EOF_Closed_Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Rejected_Min_Qty", "Win_Rate%",
             "Gross_Win_Rate%", "Gross_PnL", "Net_PnL", "Profit_Factor", "Gross_Profit_Factor",
             "Expectancy_R", "Gross_Expectancy_R", "Max_DD%", "Worst_MAE_R",
             "Max_Breakeven_Fee_Per_Side_bps", "Max_Breakeven_Roundtrip_bps",
@@ -281,6 +287,10 @@ def run_backtest(
         ])
         sw.writerow([
             symbol,
+            summary.get("Contract_Multiplier", 1.0),
+            summary.get("Tick_Size", 0.0),
+            summary.get("Lot_Step", 0.0),
+            summary.get("Min_Qty", 0.0),
             bars_processed,
             summary["Trades"],
             summary.get("EOF_Closed_Trades", 0),
@@ -291,6 +301,7 @@ def run_backtest(
             summary.get("Rejected_Min_SL_Bps", 0),
             summary.get("Rejected_Min_TP_Bps", 0),
             summary.get("Clamped_Max_Leverage", 0),
+            summary.get("Rejected_Min_Qty", 0),
             f"{summary['Win_Rate%']:.2f}",
             f"{summary.get('Gross_Win_Rate%', 0.0):.2f}",
             f"{summary['Gross_PnL']:.2f}",
@@ -314,6 +325,10 @@ def run_backtest(
         table.add_column("Metric", style="cyan")
         table.add_column("Value", style="magenta")
 
+        table.add_row("Contract Multiplier", f"{summary.get('Contract_Multiplier', 1.0):g}")
+        table.add_row("Tick Size", f"{summary.get('Tick_Size', 0.0):g}")
+        table.add_row("Lot Step", f"{summary.get('Lot_Step', 0.0):g}")
+        table.add_row("Min Qty", f"{summary.get('Min_Qty', 0.0):g}")
         table.add_row("Bars Processed", f"{bars_processed:,}")
         table.add_row("Trades", str(summary["Trades"]))
         table.add_row("EOF Closed Trades", str(summary.get("EOF_Closed_Trades", 0)))
@@ -324,6 +339,7 @@ def run_backtest(
         table.add_row("Rejected Min SL Bps", str(summary.get("Rejected_Min_SL_Bps", 0)))
         table.add_row("Rejected Min TP Bps", str(summary.get("Rejected_Min_TP_Bps", 0)))
         table.add_row("Clamped Max Leverage", str(summary.get("Clamped_Max_Leverage", 0)))
+        table.add_row("Rejected Min Qty", str(summary.get("Rejected_Min_Qty", 0)))
         table.add_row("Win Rate (net)", f"{summary['Win_Rate%']:.2f}%")
         table.add_row("Win Rate (gross)", f"{summary.get('Gross_Win_Rate%', 0.0):.2f}%")
         table.add_row("Gross PnL", f"${summary['Gross_PnL']:,.2f}")
@@ -354,7 +370,16 @@ def run_backtest(
 def main() -> None:
     parser = argparse.ArgumentParser(description="CRT Engine High-Performance Backtester")
     parser.add_argument("--data", required=True, help="Path to M1 Parquet file")
-    parser.add_argument("--symbol", default="NAS100", help="Ticker symbol")
+    parser.add_argument(
+        "--symbol",
+        default="GENERIC",
+        help=(
+            "Instrument symbol for contract specs (multiplier/tick/lot): "
+            "XAUUSD, NQ, MNQ, or GENERIC. GENERIC is the legacy $1/point "
+            "spec with no tick/lot rounding; real instruments size and "
+            "round quantity per contract."
+        ),
+    )
     parser.add_argument("--batch-size", type=int, default=32768, help="Batch size for parquet streaming")
     parser.add_argument("--fractal-bars", type=int, choices=[3, 5], default=3, help="Fractal bars window")
     parser.add_argument("--min-rr", type=float, default=3.0, help="Minimum risk/reward threshold")
