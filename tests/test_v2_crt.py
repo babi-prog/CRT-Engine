@@ -651,8 +651,8 @@ def test_ltf_mss_long_and_short_execution_and_tight_stop():
         (29100, 112.0, 102.0, 108.0),
         (29160, 114.0, 104.0, 113.0),
         (29220, 116.0, 110.0, 115.0),
-        (29280, 115.0, 112.0, 114.0),
-        (29340, 115.0, 112.0, 114.0),
+        (29280, 115.0, 110.0, 114.0),
+        (29340, 115.0, 110.0, 114.0),
     ]:
         eng_long.step(Bar(ts, 111.0, h, l, c, 1.0), AggregatorStepResult())
         assert eng_long.state == "WAITING_LTF_MSS"
@@ -802,11 +802,11 @@ def _arm_m5_bull_mss(eng: CRT3CandleEngine, c1: Bar, c2_bull: Bar) -> None:
     for ts in (28860, 28920, 28980, 29040):
         eng.step(Bar(ts, 111.0, 112.0, 105.0, 111.0, 1.0), AggregatorStepResult())
     for ts, h, l in [
-        (29100, 112.0, 102.0),
+        (29100, 113.0, 102.0),
         (29160, 114.0, 104.0),
         (29220, 116.0, 110.0),
-        (29280, 115.0, 112.0),
-        (29340, 115.0, 112.0),
+        (29280, 115.0, 110.0),
+        (29340, 115.0, 110.0),
     ]:
         eng.step(Bar(ts, 111.0, h, l, 113.0, 1.0), AggregatorStepResult())
     for ts in (29400, 29460, 29520, 29580, 29640):
@@ -1050,8 +1050,8 @@ def test_sl_bounds_filtering_min_max_and_validation():
 
 
 def test_session_filter_at_m5_mss_trigger_time():
-    # DAY = 2024-01-01 00:00:00 UTC (exact multiple of 86400)
-    day = 1704067200
+    # DAY = 2024-07-01 00:00:00 UTC (EDT: NY 09:30-12:30 local = 13:30-16:30 UTC)
+    day = 1719792000
     t_c1 = day + 4 * 3600
     t_c2 = day + 8 * 3600
     t_c3 = day + 12 * 3600  # 12:00 UTC (outside NY 13:30-16:30 UTC)
@@ -1078,7 +1078,7 @@ def test_session_filter_at_m5_mss_trigger_time():
     for off in (60, 120, 180, 240):
         eng.step(Bar(t_c3 + off, 111.0, 112.0, 105.0, 111.0, 1.0), AggregatorStepResult())
     # 12:05..12:09 M5 bar 1 (peak high 116.0, manip low 102.0)
-    for off, h, l in [(300, 112.0, 102.0), (360, 116.0, 104.0), (420, 115.0, 110.0), (480, 114.0, 111.0), (540, 114.0, 111.0)]:
+    for off, h, l in [(300, 113.0, 102.0), (360, 116.0, 104.0), (420, 115.0, 110.0), (480, 114.0, 111.0), (540, 114.0, 111.0)]:
         eng.step(Bar(t_c3 + off, 111.0, h, l, 113.0, 1.0), AggregatorStepResult())
     # 12:10..12:14 M5 bar 2 (high 114.0 < 116.0 -> confirms M5 fractal high 116.0)
     for off in (600, 660, 720, 780, 840):
@@ -1365,7 +1365,7 @@ def test_ablation_random_entry_determinism():
 
 
 def test_ablation_random_entry_filter_parity():
-    day = 1704067200
+    day = 1719792000  # 2024-07-01 UTC (EDT: NY window 13:30-16:30 UTC)
     t_c1 = day + 4 * 3600
     t_c2 = day + 8 * 3600
     t_c3 = day + 12 * 3600  # 12:00 UTC (outside NY 13:30-16:30 UTC)

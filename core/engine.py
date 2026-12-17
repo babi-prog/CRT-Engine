@@ -1,9 +1,14 @@
 from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
+import datetime
 import math
 import random
 from typing import Callable, Optional
+from zoneinfo import ZoneInfo
+
+_NY_TZ = ZoneInfo("America/New_York")
+_LONDON_TZ = ZoneInfo("Europe/London")
 
 from core.aggregator import (
     AggregatorStepResult,
@@ -240,18 +245,32 @@ class CausalFractalTracker:
         self.last_swing_high: Optional[float] = None
         self.last_swing_low: Optional[float] = None
 
+    def reset(self) -> None:
+        self._dq.clear()
+        self.last_swing_high = None
+        self.last_swing_low = None
+
     def update(self, bar: Bar) -> tuple[Optional[float], Optional[float]]:
         self._dq.append(bar)
         confirmed_high: Optional[float] = None
         confirmed_low: Optional[float] = None
         if len(self._dq) == self.fractal_bars:
+            # Only consecutive 5m buckets form a fractal; a missing bucket
+            # or a partial center bar (0 < m1_count < 5; 0 = unknown for
+            # directly constructed bars) must not confirm a swing.
+            consecutive = all(
+                self._dq[i + 1].ts_open - self._dq[i].ts_open == 300
+                for i in range(self.fractal_bars - 1)
+            )
             c = self._dq[self._center_idx]
-            if all(c.high > b.high for i, b in enumerate(self._dq) if i != self._center_idx):
-                self.last_swing_high = c.high
-                confirmed_high = c.high
-            if all(c.low < b.low for i, b in enumerate(self._dq) if i != self._center_idx):
-                self.last_swing_low = c.low
-                confirmed_low = c.low
+            center_complete = c.m1_count == 0 or c.m1_count >= 5
+            if consecutive and center_complete:
+                if all(c.high > b.high for i, b in enumerate(self._dq) if i != self._center_idx):
+                    self.last_swing_high = c.high
+                    confirmed_high = c.high
+                if all(c.low < b.low for i, b in enumerate(self._dq) if i != self._center_idx):
+                    self.last_swing_low = c.low
+                    confirmed_low = c.low
         return confirmed_high, confirmed_low
 
 
@@ -321,6 +340,9 @@ class _BaseStreamingCRTEngine:
         "_current_equity",
         "_peak_equity",
         "_max_dd_pct",
+        "_tz_cache_hour",
+        "_ny_offset_min",
+        "_london_offset_min",
     )
 
     def __init__(
@@ -394,6 +416,11 @@ class _BaseStreamingCRTEngine:
         self._current_equity: float = cfg.initial_equity
         self._peak_equity: float = cfg.initial_equity
         self._max_dd_pct: float = 0.0
+        # DST offset cache, keyed by UTC hour bucket: session checks stay
+        # allocation-free per bar while transition hours stay exact.
+        self._tz_cache_hour: int = -1
+        self._ny_offset_min: int = 0
+        self._london_offset_min: int = 0
 
     @property
     def equity(self) -> float:
@@ -785,14 +812,30 @@ class _BaseStreamingCRTEngine:
         self.limit_price = 0.0
 
     def _in_session(self, ts_sec: int) -> bool:
+        """DST-aware session windows in exchange-local time.
+
+        "ny" is 09:30-12:30 America/New_York; "london_ny" adds
+        08:00-11:00 Europe/London. Summer (EDT/BST) UTC hours match the
+        old hardcoded windows exactly; winter shifts +1h UTC. UTC offsets
+        are cached per hour bucket so the per-bar path stays scalar.
+        """
         sf = self.cfg.session_filter
         if sf == "all":
             return True
-        utc_min = (ts_sec % 86400) // 60
-        if sf == "ny":
-            return 810 <= utc_min < 990
+        hour_bucket = ts_sec // 3600
+        if hour_bucket != self._tz_cache_hour:
+            self._tz_cache_hour = hour_bucket
+            ny_off = datetime.datetime.fromtimestamp(ts_sec, tz=_NY_TZ).utcoffset()
+            lon_off = datetime.datetime.fromtimestamp(ts_sec, tz=_LONDON_TZ).utcoffset()
+            self._ny_offset_min = int(ny_off.total_seconds()) // 60 if ny_off else 0
+            self._london_offset_min = int(lon_off.total_seconds()) // 60 if lon_off else 0
+        utc_min = ts_sec // 60
+        ny_min = (utc_min + self._ny_offset_min) % 1440
+        if 570 <= ny_min < 750:  # 09:30-12:30 New York
+            return True
         if sf == "london_ny":
-            return (420 <= utc_min < 600) or (810 <= utc_min < 990)
+            london_min = (utc_min + self._london_offset_min) % 1440
+            return 480 <= london_min < 660  # 08:00-11:00 London
         return False
 
     def summary(self) -> SummaryDict:
@@ -893,6 +936,7 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
         "_m5_atr",
         "_atr_count",
         "_prev_5m_close",
+        "_stale_htf_open_ts",
     )
 
     def __init__(
@@ -906,6 +950,9 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
         self._m5_atr: float = 0.0
         self._atr_count: int = 0
         self._prev_5m_close: Optional[float] = None
+        # p4h_open_ts of HTF levels from before a weekend-scale gap; those
+        # levels are stale and must not drive sweeps after the gap.
+        self._stale_htf_open_ts: Optional[int] = None
 
     def summary(self) -> SummaryDict:
         res = super().summary()
@@ -930,9 +977,29 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
             step_res, m1_bar = m1_bar, step_res
         if step_res is None or m1_bar is None:
             return
+        if step_res.bar_skipped:
+            return
 
+        if step_res.large_gap:
+            # Weekend-scale break: pending/swept state, fractals, and the
+            # previous M5 close must not bridge the gap. An open trade is
+            # untouched. ATR is kept as a prior volatility estimate. The
+            # pre-gap partial M5/4h closes in this same step are discarded
+            # for state purposes (stale HTF levels are marked, not used).
+            if self.state != "IN_TRADE":
+                self._clear_pending()
+            self.fractal_tracker.reset()
+            self._prev_5m_close = None
+            if step_res.htf_levels is not None:
+                self._stale_htf_open_ts = step_res.htf_levels.p4h_open_ts
         if step_res.new_4h_opened and self.state != "IN_TRADE":
             self._clear_pending()
+
+        if not step_res.large_gap and step_res.closed_5m is not None:
+            # Process the closed M5 BEFORE entry handling: an MSS confirmed
+            # by this close fills at the current bar open (first M1 of the
+            # new bucket), not one M5 bucket later.
+            self._process_closed_5m(step_res.closed_5m, step_res.htf_levels)
 
         if self.state == "IN_TRADE":
             self._resolve_m1(m1_bar)
@@ -943,9 +1010,6 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
                 self._resolve_entry_bar(m1_bar, fill_at_open=True)
         elif self.state == "WAITING_LIMIT":
             self._check_waiting_limit(m1_bar)
-
-        if step_res.closed_5m is not None:
-            self._process_closed_5m(step_res.closed_5m, step_res.htf_levels)
 
     update = step
     on_bar = step
@@ -1142,7 +1206,20 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
 
         self.fractal_tracker.update(m5)
 
-        if htf_levels is None or self.state in ("IN_TRADE", "WAITING_LIMIT"):
+        # Partial M5 (gap-truncated): ATR/fractal inputs above are real
+        # data, but sweep/MSS state transitions require a complete bar.
+        # m1_count == 0 means unknown (directly constructed) and is
+        # treated as complete.
+        if 0 < m5.m1_count < 5:
+            return
+
+        if htf_levels is None or self.state in ("IN_TRADE", "WAITING_LIMIT", "PENDING_ENTRY"):
+            return
+        if (
+            self._stale_htf_open_ts is not None
+            and htf_levels.p4h_open_ts == self._stale_htf_open_ts
+        ):
+            # Levels from before a weekend-scale gap: no sweeps against them.
             return
 
         p4h_h = htf_levels.p4h_high
@@ -1284,7 +1361,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         self._manip_swing_high = 0.0
         self._mss_anchor_ts = 0
 
-    def _feed_m5(self, m1_bar: Bar) -> Optional[SyntheticM5Bar]:
+    def _feed_m5(self, m1_bar: Bar) -> tuple[SyntheticM5Bar, ...]:
         ts = m1_bar.ts_open
         return self.m5_aggregator.update(
             ts,
@@ -1312,13 +1389,34 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             step_res, m1_bar = m1_bar, step_res
         if step_res is None or m1_bar is None:
             return
+        if step_res.bar_skipped:
+            return
 
         is_ablation = self.ablation_random_entry
         is_ltf_mss = self.cfg.entry_mode == "ltf_mss" and not is_ablation
 
-        if step_res.closed_4h is not None:
+        if step_res.large_gap:
+            # Weekend-scale break: no C1/C2 pair may bridge the gap. The
+            # pre-gap closed 4h emitted in this step is discarded for
+            # pairing; two fresh consecutive post-gap closes are required.
+            # Pending/waiting state clears; an open trade is untouched.
+            self._c1 = None
+            self._c2 = None
+            self._pair_ready = False
+            if self.state != "IN_TRADE":
+                self._clear_pending()
+            self.m5_aggregator.reset()
+            self._ltf_highs.clear()
+            self._ltf_lows.clear()
+        elif step_res.closed_4h is not None:
             self._c1, self._c2 = self._c2, step_res.closed_4h
-            self._pair_ready = self._c1 is not None and self._c2 is not None
+            # Pair only consecutive 4h buckets (3-5h start spacing across
+            # DST transitions); a missing bucket breaks the pair.
+            self._pair_ready = (
+                self._c1 is not None
+                and self._c2 is not None
+                and 0 < self._c2.ts_open - self._c1.ts_open <= 5 * 3600
+            )
 
         if step_res.new_4h_opened:
             if step_res.closed_4h is not None:
@@ -1523,35 +1621,41 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         if m1_bar.high > self._manip_swing_high:
             self._manip_swing_high = m1_bar.high
 
-        # 3. Feed Synthetic M5 Aggregator and check 3-bar M5 Fractal MSS ONLY on M5 close
-        closed_m5 = self._feed_m5(m1_bar)
-        if closed_m5 is None or closed_m5.bucket_ts < self._mss_anchor_ts:
-            return
-
-        if side == "LONG":
-            f_high = self.m5_aggregator.last_fractal_high
-            f_ts = self.m5_aggregator.last_fractal_high_ts
-            if (
-                f_high is not None
-                and f_ts is not None
-                and f_ts >= self._mss_anchor_ts
-                and closed_m5.close > f_high
-                and self._in_session(closed_m5.bucket_ts)
-            ):
-                self._pending_sl = self._manip_swing_low - self.cfg.sl_buffer_pts
-                self.state = "PENDING_LTF_OPEN"
-        else:
-            f_low = self.m5_aggregator.last_fractal_low
-            f_ts = self.m5_aggregator.last_fractal_low_ts
-            if (
-                f_low is not None
-                and f_ts is not None
-                and f_ts >= self._mss_anchor_ts
-                and closed_m5.close < f_low
-                and self._in_session(closed_m5.bucket_ts)
-            ):
-                self._pending_sl = self._manip_swing_high + self.cfg.sl_buffer_pts
-                self.state = "PENDING_LTF_OPEN"
+        # 3. Feed Synthetic M5 Aggregator and check 3-bar M5 Fractal MSS ONLY
+        # on M5 close. A gap rollover can close two bars on one M1 bar;
+        # evaluate each in chronological order. Partial closes (gap-
+        # truncated, 0 < m1_count < 5) never trigger.
+        for closed_m5 in self._feed_m5(m1_bar):
+            if closed_m5.bucket_ts < self._mss_anchor_ts:
+                continue
+            if 0 < closed_m5.m1_count < 5:
+                continue
+            if side == "LONG":
+                f_high = self.m5_aggregator.last_fractal_high
+                f_ts = self.m5_aggregator.last_fractal_high_ts
+                if (
+                    f_high is not None
+                    and f_ts is not None
+                    and f_ts >= self._mss_anchor_ts
+                    and closed_m5.close > f_high
+                    and self._in_session(closed_m5.bucket_ts)
+                ):
+                    self._pending_sl = self._manip_swing_low - self.cfg.sl_buffer_pts
+                    self.state = "PENDING_LTF_OPEN"
+                    return
+            else:
+                f_low = self.m5_aggregator.last_fractal_low
+                f_ts = self.m5_aggregator.last_fractal_low_ts
+                if (
+                    f_low is not None
+                    and f_ts is not None
+                    and f_ts >= self._mss_anchor_ts
+                    and closed_m5.close < f_low
+                    and self._in_session(closed_m5.bucket_ts)
+                ):
+                    self._pending_sl = self._manip_swing_high + self.cfg.sl_buffer_pts
+                    self.state = "PENDING_LTF_OPEN"
+                    return
 
     def _process_random_ablation_5m(self, m5: Bar) -> None:
         rng = self._rng

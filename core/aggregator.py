@@ -2,8 +2,14 @@ from __future__ import annotations
 from collections import deque
 import datetime
 from dataclasses import dataclass, field
+import math
 from typing import Optional
 from zoneinfo import ZoneInfo
+
+# A gap longer than this between consecutive accepted M1 bars is treated as
+# a weekend-scale break: higher-timeframe state must not bridge it. The
+# daily 1h maintenance break (gap_seconds == 3600) stays well below it.
+LARGE_GAP_SECONDS = 4 * 3600
 
 
 @dataclass(slots=True)
@@ -14,6 +20,10 @@ class Bar:
     low: float
     close: float
     volume: float
+    # Number of M1 bars aggregated into this bar. 0 means "unknown"
+    # (directly constructed bars in tests/callers); aggregators always
+    # stamp the real count on closed 5m/4h bars.
+    m1_count: int = 0
 
 
 @dataclass(slots=True)
@@ -31,6 +41,51 @@ class AggregatorStepResult:
     new_5m_opened: bool = False
     new_4h_opened: bool = False
     htf_levels: Optional[HTFLevels] = None
+    # True when the fed bar was rejected (invalid, duplicate, or
+    # out-of-order) and no aggregator state was mutated. Engines must
+    # ignore such bars entirely.
+    bar_skipped: bool = False
+    # Missing seconds beyond the expected next minute:
+    # ts - last_accepted_ts - 60 when positive, else 0 (first bar,
+    # consecutive bars, and skipped bars all report 0).
+    gap_seconds: int = 0
+    # gap_seconds exceeded LARGE_GAP_SECONDS (weekend-scale break).
+    large_gap: bool = False
+
+
+def validate_m1_bar(
+    ts: int,
+    open_: float,
+    high: float,
+    low: float,
+    close: float,
+    volume: float,
+) -> bool:
+    """Return True when an M1 bar is structurally valid market data.
+
+    Requires a minute-aligned timestamp, finite OHLCV, strictly positive
+    prices, high/low bracketing open/close, and non-negative volume
+    (zero volume is legitimate for illiquid minutes).
+    """
+    if ts % 60 != 0:
+        return False
+    if not (
+        math.isfinite(open_)
+        and math.isfinite(high)
+        and math.isfinite(low)
+        and math.isfinite(close)
+        and math.isfinite(volume)
+    ):
+        return False
+    if open_ <= 0.0 or high <= 0.0 or low <= 0.0 or close <= 0.0:
+        return False
+    if volume < 0.0:
+        return False
+    if high < open_ or high < close:
+        return False
+    if low > open_ or low > close:
+        return False
+    return True
 
 
 def _floor_m5_bucket(ts_sec: int) -> int:
@@ -69,8 +124,16 @@ class M5Aggregator:
     last_fractal_low: Optional[float] = None
     last_fractal_high_ts: Optional[int] = None
     last_fractal_low_ts: Optional[int] = None
+    _last_ts: Optional[int] = None
+    invalid_bars_skipped: int = 0
+    duplicate_or_out_of_order_skipped: int = 0
 
     def reset(self) -> None:
+        """Clear aggregation/fractal state (e.g. across a weekend gap).
+
+        The duplicate guard (_last_ts) and skip counters are cumulative
+        stream integrity records and intentionally survive a reset.
+        """
         self.buffer.clear()
         self._active = None
         self.last_fractal_high = None
@@ -95,23 +158,35 @@ class M5Aggregator:
         volume: float,
         bucket_ts: Optional[int] = None,
         is_bucket_last_minute: Optional[bool] = None,
-    ) -> Optional[SyntheticM5Bar]:
+    ) -> tuple[SyntheticM5Bar, ...]:
         """
         Feed one streaming M1 bar.
-        Returns a completed SyntheticM5Bar ONLY when a 5-minute candle closes:
+        Returns the SyntheticM5Bars closed by this bar, chronological:
           - Immediately upon closing the 5th minute of the bucket (minute % 5 == 4), OR
           - Upon bucket rollover if a data gap skipped minute % 5 == 4.
-        Updates confirmed 3-bar M5 fractals strictly upon M5 close (zero lookahead).
+        Both can happen on one bar (gap rollover into a bucket whose first
+        fed bar is its last minute); both closed bars are returned, never
+        overwritten. Invalid, duplicate, and out-of-order bars are skipped
+        with no state mutation and counted. Updates confirmed 3-bar M5
+        fractals strictly upon M5 close (zero lookahead).
         """
+        if not validate_m1_bar(ts, open_, high, low, close, volume):
+            self.invalid_bars_skipped += 1
+            return ()
+        if self._last_ts is not None and ts <= self._last_ts:
+            self.duplicate_or_out_of_order_skipped += 1
+            return ()
+        self._last_ts = ts
+
         resolved_bucket = _floor_m5_bucket(ts) if bucket_ts is None else bucket_ts
         resolved_last = (
             _is_m5_last_minute(ts) if is_bucket_last_minute is None else is_bucket_last_minute
         )
-        closed_bar: Optional[SyntheticM5Bar] = None
+        closed: list[SyntheticM5Bar] = []
 
         # Case A: Timestamp rolled into a new 5-minute bucket while a prior bar was still open (gap handling)
         if self._active is not None and resolved_bucket != self._active.bucket_ts:
-            closed_bar = self._finalize_active()
+            closed.append(self._finalize_active())
 
         # Open or update the current bucket in-place (zero allocation while accumulating)
         if self._active is None:
@@ -135,9 +210,9 @@ class M5Aggregator:
 
         # Case B: Exact 5-minute boundary close (e.g., :04, :09, :14, ..., :59)
         if resolved_last:
-            closed_bar = self._finalize_active()
+            closed.append(self._finalize_active())
 
-        return closed_bar
+        return tuple(closed)
 
     def _finalize_active(self) -> SyntheticM5Bar:
         bar = self._active
@@ -159,6 +234,14 @@ class M5Aggregator:
         mid = self.buffer[-2]
         right = self.buffer[-1]
 
+        # A fractal is only meaningful on three consecutive buckets with a
+        # complete mid bar: a missing bucket or a partial mid (gap-truncated
+        # extremes) must not confirm a swing.
+        if mid.bucket_ts - left.bucket_ts != 300 or right.bucket_ts - mid.bucket_ts != 300:
+            return
+        if mid.m1_count != 5:
+            return
+
         if mid.high > left.high and mid.high > right.high:
             self.last_fractal_high = mid.high
             self.last_fractal_high_ts = mid.bucket_ts
@@ -179,6 +262,7 @@ class StreamingBarAggregator:
         self._c5_low: float = 0.0
         self._c5_close: float = 0.0
         self._c5_volume: float = 0.0
+        self._c5_count: int = 0
 
         self._curr_4h_start_utc: Optional[int] = None
         self._next_4h_start_utc: Optional[int] = None
@@ -187,8 +271,13 @@ class StreamingBarAggregator:
         self._c4_low: float = 0.0
         self._c4_close: float = 0.0
         self._c4_volume: float = 0.0
+        self._c4_count: int = 0
 
         self.htf_levels: Optional[HTFLevels] = None
+
+        self._last_ts: Optional[int] = None
+        self.invalid_bars_skipped: int = 0
+        self.duplicate_or_out_of_order_skipped: int = 0
 
     def _calc_4h_bounds(self, ts_sec: int) -> tuple[int, int]:
         dt = datetime.datetime.fromtimestamp(ts_sec, tz=self._tz)
@@ -248,6 +337,21 @@ class StreamingBarAggregator:
         else:
             o, h, l, c, v = open, high, low, close, volume
 
+        # Integrity gate: invalid, duplicate, and out-of-order bars are
+        # skipped with no state mutation and counted, so corrupt ticks can
+        # never poison a higher-timeframe bucket.
+        if not validate_m1_bar(ts_sec, o, h, l, c, v):
+            self.invalid_bars_skipped += 1
+            return AggregatorStepResult(bar_skipped=True, htf_levels=self.htf_levels)
+        if self._last_ts is not None and ts_sec <= self._last_ts:
+            self.duplicate_or_out_of_order_skipped += 1
+            return AggregatorStepResult(bar_skipped=True, htf_levels=self.htf_levels)
+        gap_seconds = 0
+        if self._last_ts is not None:
+            gap_seconds = max(0, ts_sec - self._last_ts - 60)
+        self._last_ts = ts_sec
+        large_gap = gap_seconds > LARGE_GAP_SECONDS
+
         bucket_5m = (ts_sec // 300) * 300
         closed_5m: Optional[Bar] = None
         new_5m_opened: bool = False
@@ -259,6 +363,7 @@ class StreamingBarAggregator:
             self._c5_low = l
             self._c5_close = c
             self._c5_volume = v
+            self._c5_count = 1
             new_5m_opened = True
         elif bucket_5m != self._curr_5m_open_ts:
             closed_5m = Bar(
@@ -268,6 +373,7 @@ class StreamingBarAggregator:
                 low=self._c5_low,
                 close=self._c5_close,
                 volume=self._c5_volume,
+                m1_count=self._c5_count,
             )
             self._curr_5m_open_ts = bucket_5m
             self._c5_open = o
@@ -275,6 +381,7 @@ class StreamingBarAggregator:
             self._c5_low = l
             self._c5_close = c
             self._c5_volume = v
+            self._c5_count = 1
             new_5m_opened = True
         else:
             if h > self._c5_high:
@@ -283,6 +390,7 @@ class StreamingBarAggregator:
                 self._c5_low = l
             self._c5_close = c
             self._c5_volume += v
+            self._c5_count += 1
 
         closed_4h: Optional[Bar] = None
         new_4h_opened: bool = False
@@ -301,6 +409,7 @@ class StreamingBarAggregator:
                     low=self._c4_low,
                     close=self._c4_close,
                     volume=self._c4_volume,
+                    m1_count=self._c4_count,
                 )
                 self.htf_levels = HTFLevels(
                     p4h_high=closed_4h.high,
@@ -315,6 +424,7 @@ class StreamingBarAggregator:
             self._c4_low = l
             self._c4_close = c
             self._c4_volume = v
+            self._c4_count = 1
             new_4h_opened = True
         else:
             if h > self._c4_high:
@@ -323,6 +433,7 @@ class StreamingBarAggregator:
                 self._c4_low = l
             self._c4_close = c
             self._c4_volume += v
+            self._c4_count += 1
 
         return AggregatorStepResult(
             closed_5m=closed_5m,
@@ -330,11 +441,14 @@ class StreamingBarAggregator:
             new_5m_opened=new_5m_opened,
             new_4h_opened=new_4h_opened,
             htf_levels=self.htf_levels,
+            gap_seconds=gap_seconds,
+            large_gap=large_gap,
         )
 
     update = step
 
     def flush(self) -> tuple[Optional[Bar], Optional[Bar]]:
+        """Emit in-progress buckets once; a second flush returns (None, None)."""
         b5 = None
         b4 = None
         if self._curr_5m_open_ts is not None:
@@ -345,7 +459,10 @@ class StreamingBarAggregator:
                 self._c5_low,
                 self._c5_close,
                 self._c5_volume,
+                m1_count=self._c5_count,
             )
+            self._curr_5m_open_ts = None
+            self._c5_count = 0
         if self._curr_4h_start_utc is not None:
             b4 = Bar(
                 self._curr_4h_start_utc,
@@ -354,5 +471,9 @@ class StreamingBarAggregator:
                 self._c4_low,
                 self._c4_close,
                 self._c4_volume,
+                m1_count=self._c4_count,
             )
+            self._curr_4h_start_utc = None
+            self._next_4h_start_utc = None
+            self._c4_count = 0
         return b5, b4

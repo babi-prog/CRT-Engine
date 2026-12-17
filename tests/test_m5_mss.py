@@ -56,14 +56,15 @@ def test_exact_synthetic_m5_ohlcv_and_gap_rollover():
     ]
     for ts, o, h, l, c, v in m1_inputs:
         out = agg.update(ts, o, h, l, c, v, _floor_m5_bucket(ts), _is_m5_last_minute(ts))
-        assert out is None
+        assert out == ()
 
     # Minute :04 closes immediately
-    closed = agg.update(
+    closed_tuple = agg.update(
         base_ts + 240, 102.0, 105.0, 101.0, 104.5, 30.0,
         _floor_m5_bucket(base_ts + 240), _is_m5_last_minute(base_ts + 240),
     )
-    assert closed is not None
+    assert len(closed_tuple) == 1
+    closed = closed_tuple[0]
     assert closed.bucket_ts == base_ts
     assert closed.open == 100.0
     assert closed.high == 108.0
@@ -74,13 +75,14 @@ def test_exact_synthetic_m5_ohlcv_and_gap_rollover():
 
     # Gap rollover: feed :05 and :06 (skip :07, :08, :09), then arrive at :10
     b1_ts = base_ts + 300
-    assert agg.update(b1_ts + 0, 104.5, 110.0, 104.0, 109.0, 12.0, _floor_m5_bucket(b1_ts), False) is None
-    assert agg.update(b1_ts + 60, 109.0, 111.0, 103.0, 107.0, 8.0, _floor_m5_bucket(b1_ts + 60), False) is None
+    assert agg.update(b1_ts + 0, 104.5, 110.0, 104.0, 109.0, 12.0, _floor_m5_bucket(b1_ts), False) == ()
+    assert agg.update(b1_ts + 60, 109.0, 111.0, 103.0, 107.0, 8.0, _floor_m5_bucket(b1_ts + 60), False) == ()
 
     # Rollover at :10 flushes the incomplete :05 bucket cleanly
     b2_ts = base_ts + 600
-    rolled = agg.update(b2_ts, 107.0, 112.0, 106.0, 111.0, 5.0, _floor_m5_bucket(b2_ts), False)
-    assert rolled is not None
+    rolled_tuple = agg.update(b2_ts, 107.0, 112.0, 106.0, 111.0, 5.0, _floor_m5_bucket(b2_ts), False)
+    assert len(rolled_tuple) == 1
+    rolled = rolled_tuple[0]
     assert rolled.bucket_ts == b1_ts
     assert rolled.open == 104.5
     assert rolled.high == 111.0
@@ -94,9 +96,9 @@ def test_zero_lookahead_3bar_fractal_confirmation():
     agg = M5Aggregator()
     base_ts = 1704067200
 
-    def feed_m5(idx: int, o: float, h: float, l: float, c: float) -> SyntheticM5Bar | None:
+    def feed_m5(idx: int, o: float, h: float, l: float, c: float) -> tuple[SyntheticM5Bar, ...]:
         bts = base_ts + idx * 300
-        out = None
+        out: tuple[SyntheticM5Bar, ...] = ()
         for m in range(5):
             ts = bts + m * 60
             bar_o = o if m == 0 else c
@@ -205,7 +207,7 @@ def test_pessimistic_invalidation_first_all_paths():
         _feed_c1_c2(e, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
         for ts in (28860, 28920, 28980, 29040):
             e.step(Bar(ts, 111.0, 112.0, 105.0, 111.0, 1.0), AggregatorStepResult())
-        for ts, h, l in [(29100, 112.0, 102.0), (29160, 116.0, 104.0), (29220, 115.0, 108.0), (29280, 114.0, 109.0), (29340, 114.0, 109.0)]:
+        for ts, h, l in [(29100, 113.0, 102.0), (29160, 116.0, 104.0), (29220, 115.0, 108.0), (29280, 114.0, 109.0), (29340, 114.0, 109.0)]:
             e.step(Bar(ts, 111.0, h, l, 113.0, 1.0), AggregatorStepResult())
         for ts in (29400, 29460, 29520, 29580, 29640):
             e.step(Bar(ts, 113.0, 114.0, 106.0, 112.0, 1.0), AggregatorStepResult())
@@ -261,7 +263,7 @@ def test_min_max_sl_points_bounds_enforced():
         _feed_c1_c2(e, c1, c2_bull, Bar(28800, 110.0, 112.0, 105.0, 111.0, 1.0))
         for ts in (28860, 28920, 28980, 29040):
             e.step(Bar(ts, 111.0, 112.0, 105.0, 111.0, 1.0), AggregatorStepResult())
-        for ts, h, l in [(29100, 112.0, 102.0), (29160, 116.0, 104.0), (29220, 115.0, 108.0), (29280, 114.0, 109.0), (29340, 114.0, 109.0)]:
+        for ts, h, l in [(29100, 113.0, 102.0), (29160, 116.0, 104.0), (29220, 115.0, 108.0), (29280, 114.0, 109.0), (29340, 114.0, 109.0)]:
             e.step(Bar(ts, 111.0, h, l, 113.0, 1.0), AggregatorStepResult())
         for ts in (29400, 29460, 29520, 29580, 29640):
             e.step(Bar(ts, 113.0, 114.0, 106.0, 112.0, 1.0), AggregatorStepResult())

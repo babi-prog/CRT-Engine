@@ -242,9 +242,10 @@ def run_backtest(
                     float(v_arr[i]),
                 )
                 step_res = agg.step(bar)
-                engine.step(bar, step_res)
-                last_close = bar.close
-                last_ts = bar.ts_open
+                if not step_res.bar_skipped:
+                    engine.step(bar, step_res)
+                    last_close = bar.close
+                    last_ts = bar.ts_open
 
             bars_processed += n
             del ts_arr, o_arr, h_arr, l_arr, c_arr, v_arr
@@ -279,7 +280,7 @@ def run_backtest(
     with open(summary_out, "w", newline="", encoding="utf-8") as sf:
         sw = csv.writer(sf)
         sw.writerow([
-            "Symbol", "Contract_Multiplier", "Tick_Size", "Lot_Step", "Min_Qty", "Bars_Processed", "Trades", "EOF_Closed_Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Rejected_Min_Qty", "Win_Rate%",
+            "Symbol", "Contract_Multiplier", "Tick_Size", "Lot_Step", "Min_Qty", "Bars_Processed", "Trades", "EOF_Closed_Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Rejected_Min_Qty", "Invalid_Bars_Skipped", "Duplicate_Or_Out_Of_Order_Skipped", "Win_Rate%",
             "Gross_Win_Rate%", "Gross_PnL", "Net_PnL", "Profit_Factor", "Gross_Profit_Factor",
             "Expectancy_R", "Gross_Expectancy_R", "Max_DD%", "Worst_MAE_R",
             "Max_Breakeven_Fee_Per_Side_bps", "Max_Breakeven_Roundtrip_bps",
@@ -302,6 +303,8 @@ def run_backtest(
             summary.get("Rejected_Min_TP_Bps", 0),
             summary.get("Clamped_Max_Leverage", 0),
             summary.get("Rejected_Min_Qty", 0),
+            agg.invalid_bars_skipped,
+            agg.duplicate_or_out_of_order_skipped,
             f"{summary['Win_Rate%']:.2f}",
             f"{summary.get('Gross_Win_Rate%', 0.0):.2f}",
             f"{summary['Gross_PnL']:.2f}",
@@ -340,6 +343,8 @@ def run_backtest(
         table.add_row("Rejected Min TP Bps", str(summary.get("Rejected_Min_TP_Bps", 0)))
         table.add_row("Clamped Max Leverage", str(summary.get("Clamped_Max_Leverage", 0)))
         table.add_row("Rejected Min Qty", str(summary.get("Rejected_Min_Qty", 0)))
+        table.add_row("Invalid Bars Skipped", str(agg.invalid_bars_skipped))
+        table.add_row("Duplicate/Out-of-Order Skipped", str(agg.duplicate_or_out_of_order_skipped))
         table.add_row("Win Rate (net)", f"{summary['Win_Rate%']:.2f}%")
         table.add_row("Win Rate (gross)", f"{summary.get('Gross_Win_Rate%', 0.0):.2f}%")
         table.add_row("Gross PnL", f"${summary['Gross_PnL']:,.2f}")
@@ -361,6 +366,8 @@ def run_backtest(
     result.update({
         "Symbol": symbol,
         "Bars_Processed": bars_processed,
+        "Invalid_Bars_Skipped": agg.invalid_bars_skipped,
+        "Duplicate_Or_Out_Of_Order_Skipped": agg.duplicate_or_out_of_order_skipped,
         "Peak_RSS_MB": peak_rss,
         "Elapsed_Sec": elapsed,
     })
@@ -391,7 +398,11 @@ def main() -> None:
         "--session-filter",
         choices=["all", "ny", "london_ny"],
         default="all",
-        help="UTC session killzone filter for trade entries",
+        help=(
+            "Session killzone filter for trade entries, in exchange-local "
+            "time (DST-aware): ny = 09:30-12:30 America/New_York; "
+            "london_ny adds 08:00-11:00 Europe/London"
+        ),
     )
     parser.add_argument(
         "--crt-model",

@@ -270,13 +270,10 @@ def test_retrace_50_short_and_long_limit_fill_and_config_validation():
 
     # MSS down -> disp_high=205.0, disp_low=165.0 -> limit_price=185.0
     m5_mss = Bar(1200, 185.0, 186.0, 165.0, 166.0, 50.0)
-    engine.step(m5_mss, AggregatorStepResult(closed_5m=m5_mss, htf_levels=htf))
+    # First 1m bar of the next bucket stays below limit_price -> WAITING_LIMIT
+    engine.step(Bar(1500, 170.0, 184.0, 168.0, 180.0, 5.0), AggregatorStepResult(closed_5m=m5_mss, new_5m_opened=True, htf_levels=htf))
     assert engine.state == "WAITING_LIMIT"
     assert engine.limit_price == pytest.approx(185.0)
-
-    # 1m bar below limit_price stays WAITING_LIMIT
-    engine.step(Bar(1500, 170.0, 184.0, 168.0, 180.0, 5.0), AggregatorStepResult(new_5m_opened=True, htf_levels=htf))
-    assert engine.state == "WAITING_LIMIT"
 
     # 1m bar touches limit_price=185.0 (even if low crosses 150.0, TP not credited on fill bar)
     engine.step(Bar(1560, 180.0, 186.0, 149.0, 152.0, 5.0), AggregatorStepResult(htf_levels=htf))
@@ -310,12 +307,13 @@ def test_retrace_50_short_and_long_limit_fill_and_config_validation():
 
     # MSS up -> disp_low=95.0, disp_high=135.0 -> limit_price=115.0
     m5_bull_mss = Bar(3000, 105.0, 135.0, 104.0, 134.0, 50.0)
-    engine.step(m5_bull_mss, AggregatorStepResult(closed_5m=m5_bull_mss, htf_levels=htf))
+    # First 1m bar of the next bucket stays above limit_price -> WAITING_LIMIT
+    engine.step(Bar(3300, 125.0, 128.0, 120.0, 126.0, 5.0), AggregatorStepResult(closed_5m=m5_bull_mss, new_5m_opened=True, htf_levels=htf))
     assert engine.state == "WAITING_LIMIT"
     assert engine.limit_price == pytest.approx(115.0)
 
     # 1m bar touches limit_price=115.0 (high above 150 does not credit TP on fill bar)
-    engine.step(Bar(3300, 125.0, 160.0, 114.0, 130.0, 5.0), AggregatorStepResult(new_5m_opened=True, htf_levels=htf))
+    engine.step(Bar(3360, 125.0, 160.0, 114.0, 130.0, 5.0), AggregatorStepResult(htf_levels=htf))
     assert engine.state == "IN_TRADE"
     assert engine._side == "LONG"
     assert engine._entry_price == pytest.approx(115.0)
