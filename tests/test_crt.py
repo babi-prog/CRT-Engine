@@ -97,7 +97,7 @@ def test_e2e_synthetic_multiday_parquet_and_csv_schemas(tmp_path):
         assert headers == expected_trade_headers
 
     expected_summary_headers = [
-        "Symbol", "Contract_Multiplier", "Tick_Size", "Lot_Step", "Min_Qty", "Bars_Processed", "Trades", "EOF_Closed_Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Rejected_Min_Qty", "Invalid_Bars_Skipped", "Duplicate_Or_Out_Of_Order_Skipped", "Win_Rate%",
+        "Segment", "Symbol", "Contract_Multiplier", "Tick_Size", "Lot_Step", "Min_Qty", "Bars_Processed", "Trades", "EOF_Closed_Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Rejected_Min_Qty", "Invalid_Bars_Skipped", "Duplicate_Or_Out_Of_Order_Skipped", "Win_Rate%",
         "Gross_Win_Rate%", "Gross_PnL", "Net_PnL", "Profit_Factor", "Gross_Profit_Factor",
         "Expectancy_R", "Gross_Expectancy_R", "Max_DD%", "Worst_MAE_R",
         "Max_Breakeven_Fee_Per_Side_bps", "Max_Breakeven_Roundtrip_bps",

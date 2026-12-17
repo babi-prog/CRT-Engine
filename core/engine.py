@@ -64,6 +64,13 @@ class CRTConfig:
     ablation_random_entry: bool = False
     ablation_seed: int = 42
     ablation_prob: float = 0.05
+    # Matched random-entry null: baseline trigger points/conditions are
+    # evaluated exactly as in the baseline run; only direction is
+    # randomized (seeded coin flip at the entry point, geometry mirrored
+    # around the entry reference preserving SL/TP distances). Trade
+    # count is matched at trigger level; in-trade blocking can cause
+    # small count divergence vs baseline because exit timing differs.
+    ablation_matched_entry: bool = False
 
     def __post_init__(self) -> None:
         # Normalize + validate the instrument symbol; unknown symbols fail
@@ -80,6 +87,16 @@ class CRTConfig:
         if self.ablation_random_entry and self.crt_model != "v2_3candle":
             raise ValueError(
                 "Ablation random entry is only supported on v2 engine. Run with --crt-model v2_3candle"
+            )
+        if self.ablation_matched_entry and not self.ablation_random_entry:
+            raise ValueError(
+                "ablation_matched_entry requires ablation_random_entry=True; "
+                "the matched null is a mode of the random-entry ablation."
+            )
+        if self.ablation_matched_entry and self.crt_model != "v2_3candle":
+            raise ValueError(
+                "Matched random-entry ablation is only supported on v2 engine. "
+                "Run with --crt-model v2_3candle"
             )
         if self.entry_mode not in ("market", "retrace_50", "c3_open", "wick_oez", "ltf_mss"):
             raise ValueError(
@@ -171,20 +188,37 @@ class CRTConfig:
                 self.htf_ema_period,
                 "v2_3candle with htf_trend_filter=True",
             )
-        if self.ablation_random_entry and self.min_c1_range_bps != 0.0:
-            # Random-entry ablation bypasses C1/C2 evaluation entirely.
+        if (
+            self.ablation_random_entry
+            and not self.ablation_matched_entry
+            and self.min_c1_range_bps != 0.0
+        ):
+            # Unmatched random-entry ablation bypasses C1/C2 evaluation
+            # entirely. In matched mode the baseline C1 range gate is a
+            # trigger condition, so it stays applicable.
             inapplicable(
                 "min_c1_range_bps",
                 self.min_c1_range_bps,
-                "v2_3candle without ablation_random_entry",
+                "v2_3candle without ablation_random_entry, or matched ablation",
             )
-        if self.ltf_swing_lookback != 5 and not self.ablation_random_entry:
+        if self.ltf_swing_lookback != 5 and not (
+            self.ablation_random_entry and not self.ablation_matched_entry
+        ):
             # Baseline MSS uses fixed 3-bar M5 fractals; the lookback only
-            # sizes the random-entry ablation stop window.
+            # sizes the unmatched random-entry ablation stop window. The
+            # matched null reuses baseline geometry, so it has no window.
             inapplicable(
                 "ltf_swing_lookback",
                 self.ltf_swing_lookback,
-                "v2_3candle with ablation_random_entry=True",
+                "v2_3candle with unmatched ablation_random_entry=True",
+            )
+        if self.ablation_matched_entry and self.ablation_prob != 0.05:
+            # Matched triggers are the baseline triggers; there is no
+            # entry probability to tune.
+            inapplicable(
+                "ablation_prob",
+                self.ablation_prob,
+                "v2_3candle with unmatched ablation_random_entry=True",
             )
         if self.zero_friction and (
             self.fee_bps_per_side != 2.0 or self.slippage_bps_per_side != 0.5
@@ -281,6 +315,7 @@ class _BaseStreamingCRTEngine:
         "cfg",
         "on_trade_close",
         "state",
+        "entries_enabled",
         "limit_price",
         "rejected_rr_count",
         "min_sl_points",
@@ -353,6 +388,9 @@ class _BaseStreamingCRTEngine:
         self.cfg = cfg
         self.on_trade_close = on_trade_close
         self.state = "IDLE"
+        # Warmup suppression (train/OOS split): when False, setups still
+        # arm and aggregators/EMA/fractals warm, but no position opens.
+        self.entries_enabled: bool = True
         self.limit_price: float = 0.0
         self.rejected_rr_count: int = 0
         self.min_sl_points: float = cfg.min_sl_points
@@ -435,6 +473,11 @@ class _BaseStreamingCRTEngine:
         self._pending_tp2 = 0.0
         self._planned_rr = 0.0
 
+    def clear_pending(self) -> None:
+        """Public pending-state reset (e.g. warmup -> live boundary)."""
+        if self.state != "IN_TRADE":
+            self._clear_pending()
+
     def _quantize_to_tick(self, price: float, round_up: bool) -> float:
         tick = self._tick_size
         if tick <= 0.0:
@@ -471,7 +514,11 @@ class _BaseStreamingCRTEngine:
         quantization breaks the geometry or the sized quantity falls
         below the instrument minimum. Quantity, notional, and risk all
         use the contract multiplier: risk_usd = qty * sl_dist * mult.
+        Also returns False while entries are suppressed for warmup.
         """
+        if not self.entries_enabled:
+            self._clear_pending()
+            return False
         if self._tick_size > 0.0:
             # SL rounds away from entry (never tighter than planned),
             # TPs round toward entry (never farther than planned).
@@ -1305,6 +1352,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         "_manip_swing_high",
         "_mss_anchor_ts",
         "ablation_random_entry",
+        "ablation_matched_entry",
         "ablation_prob",
         "_rng",
         "_ltf_highs",
@@ -1342,6 +1390,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         self._manip_swing_high: float = 0.0
         self._mss_anchor_ts: int = 0
         self.ablation_random_entry: bool = cfg.ablation_random_entry
+        self.ablation_matched_entry: bool = cfg.ablation_matched_entry
         self.ablation_prob: float = cfg.ablation_prob
         self._rng = random.Random(cfg.ablation_seed) if self.ablation_random_entry else None
         self._ltf_highs: deque[float] = deque(maxlen=self.ltf_swing_lookback)
@@ -1392,7 +1441,10 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         if step_res.bar_skipped:
             return
 
-        is_ablation = self.ablation_random_entry
+        # Unmatched ablation replaces baseline entry logic with random
+        # timing; matched ablation runs the baseline flows untouched and
+        # only flips direction at the entry point.
+        is_ablation = self.ablation_random_entry and not self.ablation_matched_entry
         is_ltf_mss = self.cfg.entry_mode == "ltf_mss" and not is_ablation
 
         if step_res.large_gap:
@@ -1488,8 +1540,30 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
     update = step
     on_bar = step
 
+    def _matched_flip(
+        self, side: str, entry_ref: float, sl: float, tp1: float, tp2: float
+    ) -> tuple[str, float, float, float]:
+        """Matched-null direction randomization at a baseline entry point.
+
+        No-op outside matched ablation. With p=0.5 (seeded RNG) the
+        direction flips and SL/TP geometry mirrors around the entry
+        reference, preserving sl/tp1/tp2 distances exactly, so the null
+        trade has identical entry timestamp/price, risk distance, and
+        target distances as the baseline trade it replaces.
+        """
+        if not self.ablation_matched_entry or self._rng is None:
+            return side, sl, tp1, tp2
+        if self._rng.random() >= 0.5:
+            return side, sl, tp1, tp2
+        sl_dist = abs(entry_ref - sl)
+        tp1_dist = abs(tp1 - entry_ref)
+        tp2_dist = abs(tp2 - entry_ref)
+        if side == "LONG":
+            return "SHORT", entry_ref + sl_dist, entry_ref - tp1_dist, entry_ref - tp2_dist
+        return "LONG", entry_ref - sl_dist, entry_ref + tp1_dist, entry_ref + tp2_dist
+
     def _evaluate_c1_c2(self, m1_bar: Bar) -> None:
-        if self.ablation_random_entry:
+        if self.ablation_random_entry and not self.ablation_matched_entry:
             return
         c1 = self._c1
         c2 = self._c2
@@ -1585,6 +1659,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             return
 
         if self.cfg.entry_mode == "c3_open":
+            side, sl, tp1, tp2 = self._matched_flip(side, entry_ref, sl, tp1, tp2)
             self._open_trade(side, entry_ref, sl, tp1, tp2, sl_dist, rr_tp1, m1_bar.ts_open)
             return
 
@@ -1718,11 +1793,17 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
 
         # 1. Pessimistic Open Invalidation BEFORE Fill
         if side == "LONG":
-            if entry <= sl or (not self.ablation_random_entry and entry <= self._ltf_c2_extreme):
+            if entry <= sl or (
+                not (self.ablation_random_entry and not self.ablation_matched_entry)
+                and entry <= self._ltf_c2_extreme
+            ):
                 self._clear_pending()
                 return
         else:
-            if entry >= sl or (not self.ablation_random_entry and entry >= self._ltf_c2_extreme):
+            if entry >= sl or (
+                not (self.ablation_random_entry and not self.ablation_matched_entry)
+                and entry >= self._ltf_c2_extreme
+            ):
                 self._clear_pending()
                 return
 
@@ -1752,7 +1833,10 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             return
 
         # 3. Fill at the bar open: the position is live for the whole
-        # bar, so full SL-before-TP entry-bar resolution applies.
+        # bar, so full SL-before-TP entry-bar resolution applies. The
+        # matched flip is decided here, at the actual fill, mirrored
+        # around the entry open with baseline distances preserved.
+        side, sl, tp1, tp2 = self._matched_flip(side, entry, sl, tp1, tp2)
         if self._open_trade(side, entry, sl, tp1, tp2, sl_dist, rr_tp1, m1_bar.ts_open):
             self._resolve_entry_bar(m1_bar, fill_at_open=True)
 
@@ -1791,12 +1875,18 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self._clear_pending()
             return
 
+        # Matched flip at the limit fill itself: pending levels stay
+        # baseline, so the fill bar/price are exactly the baseline
+        # fill; only the opened direction/geometry mirrors.
+        side, sl, tp1, tp2 = self._matched_flip(
+            side, self.limit_price, self._pending_sl, self._pending_tp1, self._pending_tp2
+        )
         if self._open_trade(
             side,
             self.limit_price,
-            self._pending_sl,
-            self._pending_tp1,
-            self._pending_tp2,
+            sl,
+            tp1,
+            tp2,
             sl_dist,
             self._planned_rr,
             m1_bar.ts_open,

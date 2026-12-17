@@ -1,12 +1,18 @@
 from __future__ import annotations
 import argparse
 import csv
+import dataclasses
+import datetime
 import gc
+import hashlib
+import json
+import math
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Generator, Tuple
+from typing import Generator, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -96,6 +102,394 @@ def stream_m1_parquet(
         yield ts_sec, o, h, l, c, v
 
 
+# ---------------------------------------------------------------------------
+# Batch D: run manifests, non-overwriting outputs, split + null statistics
+# ---------------------------------------------------------------------------
+
+_SUMMARY_COLUMNS = [
+    "Segment", "Symbol", "Contract_Multiplier", "Tick_Size", "Lot_Step",
+    "Min_Qty", "Bars_Processed", "Trades", "EOF_Closed_Trades",
+    "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend",
+    "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps",
+    "Clamped_Max_Leverage", "Rejected_Min_Qty", "Invalid_Bars_Skipped",
+    "Duplicate_Or_Out_Of_Order_Skipped", "Win_Rate%", "Gross_Win_Rate%",
+    "Gross_PnL", "Net_PnL", "Profit_Factor", "Gross_Profit_Factor",
+    "Expectancy_R", "Gross_Expectancy_R", "Max_DD%", "Worst_MAE_R",
+    "Max_Breakeven_Fee_Per_Side_bps", "Max_Breakeven_Roundtrip_bps",
+    "Peak_RSS_MB", "Elapsed_Sec",
+]
+
+_NULL_METRICS = ("Trades", "Net_PnL", "Expectancy_R", "Win_Rate%", "Profit_Factor", "Max_DD%")
+
+
+def _canonical_json(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _config_hash(config_dict: dict) -> str:
+    return hashlib.sha256(_canonical_json(config_dict).encode("utf-8")).hexdigest()
+
+
+def _json_safe(obj):
+    """Recursively replace non-finite floats so manifests are strict JSON."""
+    if isinstance(obj, float):
+        if math.isnan(obj):
+            return "nan"
+        if math.isinf(obj):
+            return "inf" if obj > 0 else "-inf"
+        return obj
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+def _data_fingerprint(path: str) -> dict:
+    """Streamed SHA-256 fingerprint; scalar memory regardless of file size.
+
+    A missing/unreadable file records nulls plus the error instead of
+    raising here: the streaming pass remains the authority that fails
+    the run, and the manifest still documents what was attempted.
+    """
+    fp: dict = {"path": path, "size_bytes": None, "mtime_utc": None, "sha256": None}
+    try:
+        st = os.stat(path)
+        fp["size_bytes"] = st.st_size
+        fp["mtime_utc"] = datetime.datetime.fromtimestamp(
+            st.st_mtime, tz=datetime.timezone.utc
+        ).isoformat()
+        digest = hashlib.sha256()
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        fp["sha256"] = digest.hexdigest()
+    except OSError as exc:
+        fp["error"] = f"{type(exc).__name__}: {exc}"
+    return fp
+
+
+def _git_sha() -> str:
+    """Best-effort HEAD SHA of the repo containing this file; never raises."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        sha = out.stdout.strip()
+        if out.returncode == 0 and sha:
+            return sha
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _suffixed_path(path: str, suffix: str) -> str:
+    p = Path(path)
+    return str(p.with_name(f"{p.stem}{suffix}{p.suffix}"))
+
+
+def _resolve_output_path(path: str, run_id: str) -> str:
+    """Non-overwriting output resolution.
+
+    Returns ``path`` if free; otherwise inserts ``_<run_id>`` before the
+    extension, then a counter if that is also taken. Existing files are
+    never truncated or replaced.
+    """
+    if not os.path.exists(path):
+        return path
+    candidate = _suffixed_path(path, f"_{run_id}")
+    if not os.path.exists(candidate):
+        return candidate
+    counter = 2
+    while True:
+        candidate = _suffixed_path(path, f"_{run_id}_{counter}")
+        if not os.path.exists(candidate):
+            return candidate
+        counter += 1
+
+
+def _percentile(sorted_values: list, q: float) -> float:
+    """Linear-interpolation percentile of pre-sorted values, q in [0, 1]."""
+    if not sorted_values:
+        return 0.0
+    if len(sorted_values) == 1:
+        return float(sorted_values[0])
+    pos = q * (len(sorted_values) - 1)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, len(sorted_values) - 1)
+    frac = pos - lo
+    return float(sorted_values[lo]) * (1.0 - frac) + float(sorted_values[hi]) * frac
+
+
+def _null_aggregate(seed_rows: list, baseline: dict) -> dict:
+    """Aggregate matched-null seed rows and empirical p-values vs baseline.
+
+    std is the population standard deviation across seeds. Empirical
+    p-value p = (1 + #{null >= baseline}) / (1 + N), so p is in (0, 1]
+    and small p means the baseline beat (almost) every null seed.
+    """
+    aggregate: dict = {}
+    for metric in _NULL_METRICS:
+        values = sorted(float(r[metric]) for r in seed_rows)
+        n = len(values)
+        mean = sum(values) / n if n else 0.0
+        var = sum((v - mean) ** 2 for v in values) / n if n else 0.0
+        aggregate[metric] = {
+            "mean": mean,
+            "std": math.sqrt(var),
+            "min": values[0] if values else 0.0,
+            "p5": _percentile(values, 0.05),
+            "p50": _percentile(values, 0.50),
+            "p95": _percentile(values, 0.95),
+            "max": values[-1] if values else 0.0,
+        }
+    p_values: dict = {}
+    for metric in ("Net_PnL", "Expectancy_R"):
+        base_val = float(baseline[metric])
+        ge = sum(1 for r in seed_rows if float(r[metric]) >= base_val)
+        p_values[metric] = (1 + ge) / (1 + len(seed_rows))
+    return {"seeds": seed_rows, "aggregate": aggregate, "p_values": p_values,
+            "baseline": {m: baseline[m] for m in _NULL_METRICS}}
+
+
+def _summary_row(segment: str, symbol: str, run: dict) -> list:
+    s = run["summary"]
+    return [
+        segment,
+        symbol,
+        s.get("Contract_Multiplier", 1.0),
+        s.get("Tick_Size", 0.0),
+        s.get("Lot_Step", 0.0),
+        s.get("Min_Qty", 0.0),
+        run["bars_processed"],
+        s["Trades"],
+        s.get("EOF_Closed_Trades", 0),
+        s["Rejected_RR"],
+        s.get("Rejected_C1_Range", 0),
+        s.get("Rejected_HTF_Trend", 0),
+        s.get("Rejected_SL_Bounds", 0),
+        s.get("Rejected_Min_SL_Bps", 0),
+        s.get("Rejected_Min_TP_Bps", 0),
+        s.get("Clamped_Max_Leverage", 0),
+        s.get("Rejected_Min_Qty", 0),
+        run["invalid_bars_skipped"],
+        run["duplicate_or_out_of_order_skipped"],
+        f"{s['Win_Rate%']:.2f}",
+        f"{s.get('Gross_Win_Rate%', 0.0):.2f}",
+        f"{s['Gross_PnL']:.2f}",
+        f"{s['Net_PnL']:.2f}",
+        f"{s['Profit_Factor']:.2f}",
+        f"{s.get('Gross_Profit_Factor', 0.0):.2f}",
+        f"{s['Expectancy_R']:.2f}",
+        f"{s.get('Gross_Expectancy_R', 0.0):.2f}",
+        f"{s['Max_DD%']:.2f}",
+        f"{s.get('Worst_MAE_R', 0.0):.2f}",
+        f"{s['Max_Breakeven_Fee_Per_Side_bps']:.2f}",
+        f"{s.get('Max_Breakeven_Roundtrip_bps', 0.0):.2f}",
+        f"{run['peak_rss_mb']:.2f}",
+        f"{run['elapsed_sec']:.2f}",
+    ]
+
+
+def _print_summary_table(segment: str, symbol: str, run: dict, max_rss_mb: float) -> None:
+    s = run["summary"]
+    console = Console()
+    rss_style = "green" if run["peak_rss_mb"] < max_rss_mb else "red"
+    table = Table(title=f"CRT Engine Backtest Summary - {symbol} [{segment}]")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", style="magenta")
+    table.add_row("Contract Multiplier", f"{s.get('Contract_Multiplier', 1.0):g}")
+    table.add_row("Tick Size", f"{s.get('Tick_Size', 0.0):g}")
+    table.add_row("Lot Step", f"{s.get('Lot_Step', 0.0):g}")
+    table.add_row("Min Qty", f"{s.get('Min_Qty', 0.0):g}")
+    table.add_row("Bars Processed", f"{run['bars_processed']:,}")
+    table.add_row("Trades", str(s["Trades"]))
+    table.add_row("EOF Closed Trades", str(s.get("EOF_Closed_Trades", 0)))
+    table.add_row("Rejected R:R", str(s["Rejected_RR"]))
+    table.add_row("Rejected C1 Range", str(s.get("Rejected_C1_Range", 0)))
+    table.add_row("Rejected HTF Trend", str(s.get("Rejected_HTF_Trend", 0)))
+    table.add_row("Rejected SL Bounds", str(s.get("Rejected_SL_Bounds", 0)))
+    table.add_row("Rejected Min SL Bps", str(s.get("Rejected_Min_SL_Bps", 0)))
+    table.add_row("Rejected Min TP Bps", str(s.get("Rejected_Min_TP_Bps", 0)))
+    table.add_row("Clamped Max Leverage", str(s.get("Clamped_Max_Leverage", 0)))
+    table.add_row("Rejected Min Qty", str(s.get("Rejected_Min_Qty", 0)))
+    table.add_row("Invalid Bars Skipped", str(run["invalid_bars_skipped"]))
+    table.add_row("Duplicate/Out-of-Order Skipped", str(run["duplicate_or_out_of_order_skipped"]))
+    table.add_row("Win Rate (net)", f"{s['Win_Rate%']:.2f}%")
+    table.add_row("Win Rate (gross)", f"{s.get('Gross_Win_Rate%', 0.0):.2f}%")
+    table.add_row("Gross PnL", f"${s['Gross_PnL']:,.2f}")
+    table.add_row("Net PnL", f"${s['Net_PnL']:,.2f}")
+    table.add_row("Profit Factor (net)", f"{s['Profit_Factor']:.2f}")
+    table.add_row("Profit Factor (gross)", f"{s.get('Gross_Profit_Factor', 0.0):.2f}")
+    table.add_row("Expectancy R (net)", f"{s['Expectancy_R']:.2f}R")
+    table.add_row("Expectancy R (gross)", f"{s.get('Gross_Expectancy_R', 0.0):.2f}R")
+    table.add_row("Max Drawdown", f"{s['Max_DD%']:.2f}%")
+    table.add_row("Worst MAE", f"{s.get('Worst_MAE_R', 0.0):.2f}R")
+    table.add_row("Max Breakeven Fee (per side)", f"{s['Max_Breakeven_Fee_Per_Side_bps']:.2f} bps")
+    table.add_row("Max Breakeven Fee (roundtrip)", f"{s.get('Max_Breakeven_Roundtrip_bps', 0.0):.2f} bps")
+    table.add_row("Peak RSS", f"[{rss_style}]{run['peak_rss_mb']:.2f} MB[/{rss_style}]")
+    elapsed = run["elapsed_sec"]
+    table.add_row("Elapsed Time", f"{elapsed:.2f}s ({run['bars_processed'] / elapsed:.0f} bars/s)" if elapsed > 0 else "0.00s")
+    console.print(Panel(table, title="[bold green]Backtest Completed[/bold green]"))
+
+
+def _run_single(
+    *,
+    data: str,
+    cfg: CRTConfig,
+    batch_size: int,
+    ny_anchor_offset: int,
+    max_rss_mb: float,
+    symbol: str,
+    trades_path: Optional[str],
+    ts_start: Optional[int] = None,
+    ts_end: Optional[int] = None,
+    entries_from_ts: Optional[int] = None,
+    show_ui: bool = True,
+    label: str = "Full",
+) -> dict:
+    """Stream the data once through a fresh aggregator+engine.
+
+    Optional [ts_start, ts_end) window filters bars before aggregation.
+    ``entries_from_ts`` suppresses entries until that timestamp (warmup:
+    aggregator/EMA/fractals/ATR warm, pending cleared at the boundary so
+    warmup setups cannot leak into the live segment). Trades are written
+    only when ``trades_path`` is given (null-seed runs skip trade files).
+    """
+    trades_file = None
+    trades_writer = None
+    if trades_path is not None:
+        trades_file = open(trades_path, "w", newline="", encoding="utf-8")
+        trades_writer = csv.writer(trades_file)
+        trades_writer.writerow([
+            "Trade_ID", "Symbol", "Side", "Entry_TS", "Exit_TS",
+            "Entry_Price", "Exit_Price", "SL_Price", "TP1_Price", "TP2_Price", "Qty",
+            "Planned_RR", "TP1_Hit", "Exit_Reason", "Gross_PnL", "Net_PnL", "R_Multiple",
+            "Gross_R_Multiple", "MAE_R", "MFE_R",
+        ])
+
+    def on_trade_close(rec: ClosedTradeRecord) -> None:
+        if trades_writer is None:
+            return
+        trades_writer.writerow([
+            rec.trade_id, symbol, rec.side, rec.entry_ts, rec.exit_ts,
+            f"{rec.entry_price:.5f}", f"{rec.exit_price:.5f}",
+            f"{rec.sl:.5f}", f"{rec.tp1:.5f}", f"{rec.tp2:.5f}",
+            f"{rec.qty:.10g}", f"{rec.planned_rr:.2f}", rec.tp1_hit,
+            rec.exit_reason, f"{rec.gross_pnl:.2f}", f"{rec.net_pnl:.2f}",
+            f"{rec.r_multiple:.2f}", f"{rec.gross_r_multiple:.2f}",
+            f"{rec.mae_r:.2f}", f"{rec.mfe_r:.2f}",
+        ])
+        trades_file.flush()
+
+    agg = StreamingBarAggregator(ny_anchor_hour_offset=ny_anchor_offset)
+    engine = create_crt_engine(cfg, on_trade_close=on_trade_close)
+    if entries_from_ts is not None:
+        engine.entries_enabled = False
+
+    t_start = time.time()
+    bars_processed = 0
+    accepted = 0
+    last_close = 0.0
+    last_ts = 0
+
+    progress = None
+    task_id = None
+    if show_ui:
+        console = Console()
+        progress = Progress(
+            SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+            BarColumn(), TimeElapsedColumn(), console=console,
+        )
+        progress.start()
+        task_id = progress.add_task(f"Processing {symbol} [{label}]...", total=None)
+
+    try:
+        for ts_arr, o_arr, h_arr, l_arr, c_arr, v_arr in stream_m1_parquet(data, batch_size=batch_size):
+            n = len(ts_arr)
+            for i in range(n):
+                ts = int(ts_arr[i])
+                if ts_start is not None and ts < ts_start:
+                    continue
+                if ts_end is not None and ts >= ts_end:
+                    continue
+                bars_processed += 1
+                if (
+                    entries_from_ts is not None
+                    and not engine.entries_enabled
+                    and ts >= entries_from_ts
+                ):
+                    engine.entries_enabled = True
+                    engine.clear_pending()
+                bar = Bar(ts, float(o_arr[i]), float(h_arr[i]), float(l_arr[i]),
+                          float(c_arr[i]), float(v_arr[i]))
+                step_res = agg.step(bar)
+                if not step_res.bar_skipped:
+                    engine.step(bar, step_res)
+                    accepted += 1
+                    last_close = bar.close
+                    last_ts = bar.ts_open
+
+            del ts_arr, o_arr, h_arr, l_arr, c_arr, v_arr
+            gc.collect()
+            enforce_rss_budget(max_rss_mb, strict=True)
+
+            if show_ui and progress and task_id is not None:
+                elapsed = time.time() - t_start
+                bps = bars_processed / elapsed if elapsed > 0 else 0
+                progress.update(
+                    task_id,
+                    description=(
+                        f"[cyan]{symbol}[/] [{label}] | Bars: {bars_processed:,} | "
+                        f"{bps:.0f} bars/s | RSS: {get_current_rss_mb():.1f}MB "
+                        f"(Peak: {get_peak_rss_mb():.1f}MB)"
+                    ),
+                )
+
+        # End-of-data: flush incomplete aggregates without trading on
+        # them, force-close any open trade at the last accepted M1 close.
+        agg.flush()
+        if accepted > 0:
+            engine.finalize_eof(last_close, last_ts)
+    finally:
+        if trades_file is not None:
+            trades_file.close()
+        if show_ui and progress:
+            progress.stop()
+
+    return {
+        "summary": engine.summary(),
+        "bars_processed": bars_processed,
+        "invalid_bars_skipped": agg.invalid_bars_skipped,
+        "duplicate_or_out_of_order_skipped": agg.duplicate_or_out_of_order_skipped,
+        "peak_rss_mb": get_peak_rss_mb(),
+        "elapsed_sec": time.time() - t_start,
+    }
+
+
+def _data_timespan(data: str, batch_size: int) -> tuple[int, int]:
+    """Scalar min/max timestamp pass (streamed batches, no collect)."""
+    start: Optional[int] = None
+    end: Optional[int] = None
+    for ts_arr, *_rest in stream_m1_parquet(data, batch_size=batch_size):
+        if len(ts_arr) == 0:
+            continue
+        lo = int(np.min(ts_arr))
+        hi = int(np.max(ts_arr))
+        start = lo if start is None or lo < start else start
+        end = hi if end is None or hi > end else end
+        del ts_arr, _rest
+    if start is None or end is None or end <= start:
+        raise ValueError("Cannot split: data has no usable timestamp span")
+    return start, end
+
+
 def run_backtest(
     data: str,
     symbol: str = "GENERIC",
@@ -131,14 +525,54 @@ def run_backtest(
     ablation_random_entry: bool = False,
     ablation_seed: int = 42,
     ablation_prob: float = 0.05,
+    ablation_matched_entry: bool = False,
+    ablation_seeds: Optional[list] = None,
+    split_ratio: float = 0.0,
+    split_warmup_days: float = 0.0,
 ) -> dict:
-    trades_dir = os.path.dirname(os.path.abspath(trades_out))
-    summary_dir = os.path.dirname(os.path.abspath(summary_out))
-    if trades_dir:
-        os.makedirs(trades_dir, exist_ok=True)
-    if summary_dir:
-        os.makedirs(summary_dir, exist_ok=True)
+    """Run a backtest (plain, train/OOS split, or matched-null multi-seed).
 
+    Outputs never overwrite: existing trades/summary/manifest/null paths
+    get a ``_<run_id>`` suffix. Every invocation writes a manifest JSON
+    next to the summary with config hash, git SHA, and a streamed
+    SHA-256 data fingerprint (hashing a multi-GB parquet adds IO time;
+    that is the intended fingerprinting cost).
+
+    ``ablation_seeds`` implies matched random-entry ablation: baseline
+    runs once, then one matched-null run per seed (null trades are not
+    written; per-seed metrics land in the ablation-null CSV).
+    ``split_ratio`` in (0, 1) splits by timespan into Train/OOS with
+    optional OOS warmup days (entries suppressed until the boundary;
+    warmup=0 means the OOS engine cold-starts at the boundary).
+    Split and ablation_seeds cannot be combined yet.
+    """
+    # ---- Validate runner-level options before any output is created ----
+    if ablation_seeds is not None:
+        if split_ratio:
+            raise ValueError(
+                "split_ratio and ablation_seeds cannot be combined yet; "
+                "run the split and the matched null separately."
+            )
+        if not ablation_seeds:
+            raise ValueError("ablation_seeds must be a non-empty list of ints")
+        for seed in ablation_seeds:
+            if isinstance(seed, bool) or not isinstance(seed, int):
+                raise ValueError(f"ablation_seeds entries must be ints, got {seed!r}")
+        if len(set(ablation_seeds)) != len(ablation_seeds):
+            raise ValueError(f"ablation_seeds contains duplicates: {ablation_seeds!r}")
+        ablation_random_entry = True
+        ablation_matched_entry = True
+        ablation_seed = ablation_seeds[0]
+    if split_ratio:
+        if not (0.0 < split_ratio < 1.0):
+            raise ValueError(f"split_ratio must be in (0, 1) exclusive, got {split_ratio!r}")
+    if split_warmup_days < 0.0:
+        raise ValueError(f"split_warmup_days must be >= 0, got {split_warmup_days!r}")
+    if split_warmup_days and not split_ratio:
+        raise ValueError("split_warmup_days requires split_ratio > 0")
+
+    # Config construction validates everything (symbol, applicability
+    # guards) before any output file is opened or fingerprinted.
     cfg = CRTConfig(
         symbol=symbol,
         fractal_bars=fractal_bars,
@@ -167,216 +601,298 @@ def run_backtest(
         ablation_random_entry=ablation_random_entry,
         ablation_seed=ablation_seed,
         ablation_prob=ablation_prob,
+        ablation_matched_entry=ablation_matched_entry,
     )
-
-    # Normalized instrument symbol (unknown symbols already raised in
-    # CRTConfig, before the trades file is opened/truncated).
     symbol = cfg.symbol
 
-    trades_file = open(trades_out, "w", newline="", encoding="utf-8")
-    trades_writer = csv.writer(trades_file)
-    trades_writer.writerow([
-        "Trade_ID", "Symbol", "Side", "Entry_TS", "Exit_TS",
-        "Entry_Price", "Exit_Price", "SL_Price", "TP1_Price", "TP2_Price", "Qty",
-        "Planned_RR", "TP1_Hit", "Exit_Reason", "Gross_PnL", "Net_PnL", "R_Multiple",
-        "Gross_R_Multiple", "MAE_R", "MFE_R",
-    ])
+    config_dict = {
+        "crt_config": dataclasses.asdict(cfg),
+        "runner": {
+            "data": data,
+            "symbol": symbol,
+            "batch_size": batch_size,
+            "ny_anchor_offset": ny_anchor_offset,
+            "max_rss_mb": max_rss_mb,
+            "trades_out": trades_out,
+            "summary_out": summary_out,
+            "ablation_seeds": list(ablation_seeds) if ablation_seeds else None,
+            "split_ratio": split_ratio,
+            "split_warmup_days": split_warmup_days,
+        },
+    }
+    config_hash = _config_hash(config_dict)
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    run_id = f"{now_utc.strftime('%Y%m%dT%H%M%SZ')}-{config_hash[:8]}"
+    fingerprint = _data_fingerprint(data)
 
-    def on_trade_close(rec: ClosedTradeRecord) -> None:
-        trades_writer.writerow([
-            rec.trade_id,
-            symbol,
-            rec.side,
-            rec.entry_ts,
-            rec.exit_ts,
-            f"{rec.entry_price:.5f}",
-            f"{rec.exit_price:.5f}",
-            f"{rec.sl:.5f}",
-            f"{rec.tp1:.5f}",
-            f"{rec.tp2:.5f}",
-            f"{rec.qty:.10g}",
-            f"{rec.planned_rr:.2f}",
-            rec.tp1_hit,
-            rec.exit_reason,
-            f"{rec.gross_pnl:.2f}",
-            f"{rec.net_pnl:.2f}",
-            f"{rec.r_multiple:.2f}",
-            f"{rec.gross_r_multiple:.2f}",
-            f"{rec.mae_r:.2f}",
-            f"{rec.mfe_r:.2f}",
-        ])
-        trades_file.flush()
+    for out_path in (trades_out, summary_out):
+        out_dir = os.path.dirname(os.path.abspath(out_path))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
 
-    agg = StreamingBarAggregator(ny_anchor_hour_offset=ny_anchor_offset)
-    engine = create_crt_engine(cfg, on_trade_close=on_trade_close)
+    summary_path = _resolve_output_path(summary_out, run_id)
+    manifest_path = _resolve_output_path(
+        str(Path(summary_path).with_name(f"{Path(summary_path).stem}.manifest.json")),
+        run_id,
+    )
 
-    t_start = time.time()
-    bars_processed = 0
-    last_close = 0.0
-    last_ts = 0
+    common = dict(
+        data=data, batch_size=batch_size, ny_anchor_offset=ny_anchor_offset,
+        max_rss_mb=max_rss_mb, symbol=symbol, show_ui=show_ui,
+    )
 
-    progress = None
-    task_id = None
-    if show_ui:
-        console = Console()
-        progress = Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TimeElapsedColumn(),
-            console=console,
+    segments: dict = {}
+    summary_rows: list = []
+    outputs: dict = {"summary": summary_path, "manifest": manifest_path}
+    split_info = None
+    null_info = None
+    result: dict = {}
+
+    if split_ratio:
+        data_start, data_end = _data_timespan(data, batch_size)
+        boundary_ts = int(data_start + split_ratio * (data_end - data_start))
+        warmup_start = boundary_ts - int(split_warmup_days * 86400)
+        split_info = {
+            "ratio": split_ratio,
+            "warmup_days": split_warmup_days,
+            "data_start_ts": data_start,
+            "data_end_ts": data_end,
+            "boundary_ts": boundary_ts,
+            "boundary_iso_utc": datetime.datetime.fromtimestamp(
+                boundary_ts, tz=datetime.timezone.utc
+            ).isoformat(),
+            "warmup_start_ts": warmup_start if split_warmup_days else None,
+        }
+        trades_paths = {}
+        for segment, kwargs in (
+            ("Train", dict(ts_end=boundary_ts)),
+            ("OOS", dict(
+                ts_start=warmup_start if split_warmup_days else boundary_ts,
+                entries_from_ts=boundary_ts if split_warmup_days else None,
+            )),
+        ):
+            trades_path = _resolve_output_path(
+                _suffixed_path(trades_out, f"_{segment.lower()}"), run_id
+            )
+            trades_paths[segment] = trades_path
+            run = _run_single(
+                cfg=cfg, trades_path=trades_path, label=segment, **kwargs, **common
+            )
+            segments[segment] = run
+            summary_rows.append(_summary_row(segment, symbol, run))
+            if show_ui:
+                _print_summary_table(segment, symbol, run, max_rss_mb)
+        outputs["trades"] = trades_paths
+        result = {
+            "Segments": {
+                seg: {
+                    **dict(run["summary"]),
+                    "Symbol": symbol,
+                    "Bars_Processed": run["bars_processed"],
+                    "Invalid_Bars_Skipped": run["invalid_bars_skipped"],
+                    "Duplicate_Or_Out_Of_Order_Skipped": run["duplicate_or_out_of_order_skipped"],
+                    "Peak_RSS_MB": run["peak_rss_mb"],
+                    "Elapsed_Sec": run["elapsed_sec"],
+                    "Trades_Path": trades_paths[seg],
+                }
+                for seg, run in segments.items()
+            },
+            "Split_Boundary_TS": boundary_ts,
+            "Split_Boundary_ISO": split_info["boundary_iso_utc"],
+            "Trades_Paths": trades_paths,
+        }
+        result["Train"] = result["Segments"]["Train"]
+        result["OOS"] = result["Segments"]["OOS"]
+    elif ablation_seeds:
+        baseline_cfg = dataclasses.replace(
+            cfg,
+            ablation_random_entry=False,
+            ablation_matched_entry=False,
+            ablation_seed=42,
+            ablation_prob=0.05,
+            ltf_swing_lookback=5,
         )
-        progress.start()
-        task_id = progress.add_task(f"Processing {symbol}...", total=None)
+        trades_path = _resolve_output_path(trades_out, run_id)
+        baseline_run = _run_single(
+            cfg=baseline_cfg, trades_path=trades_path, label="Baseline", **common
+        )
+        segments["Full"] = baseline_run
+        summary_rows.append(_summary_row("Full", symbol, baseline_run))
+        if show_ui:
+            _print_summary_table("Baseline", symbol, baseline_run, max_rss_mb)
 
-    try:
-        for ts_arr, o_arr, h_arr, l_arr, c_arr, v_arr in stream_m1_parquet(data, batch_size=batch_size):
-            n = len(ts_arr)
-            for i in range(n):
-                bar = Bar(
-                    int(ts_arr[i]),
-                    float(o_arr[i]),
-                    float(h_arr[i]),
-                    float(l_arr[i]),
-                    float(c_arr[i]),
-                    float(v_arr[i]),
-                )
-                step_res = agg.step(bar)
-                if not step_res.bar_skipped:
-                    engine.step(bar, step_res)
-                    last_close = bar.close
-                    last_ts = bar.ts_open
+        seed_rows = []
+        for seed in ablation_seeds:
+            null_cfg = dataclasses.replace(cfg, ablation_seed=seed)
+            null_run = _run_single(
+                cfg=null_cfg, trades_path=None, label=f"Null seed {seed}", **common
+            )
+            s = null_run["summary"]
+            seed_rows.append({
+                "Seed": seed,
+                "Trades": s["Trades"],
+                "Net_PnL": s["Net_PnL"],
+                "Expectancy_R": s["Expectancy_R"],
+                "Win_Rate%": s["Win_Rate%"],
+                "Profit_Factor": s["Profit_Factor"],
+                "Max_DD%": s["Max_DD%"],
+            })
 
-            bars_processed += n
-            del ts_arr, o_arr, h_arr, l_arr, c_arr, v_arr
-            gc.collect()
-            enforce_rss_budget(max_rss_mb, strict=True)
+        null_info = _null_aggregate(seed_rows, baseline_run["summary"])
+        null_path = _resolve_output_path(
+            _suffixed_path(summary_path, "_ablation_null"), run_id
+        )
+        with open(null_path, "w", newline="", encoding="utf-8") as nf:
+            nw = csv.writer(nf)
+            nw.writerow(["Seed", "Trades", "Net_PnL", "Expectancy_R",
+                         "Win_Rate%", "Profit_Factor", "Max_DD%"])
+            for row in seed_rows:
+                nw.writerow([
+                    row["Seed"], row["Trades"], f"{row['Net_PnL']:.2f}",
+                    f"{row['Expectancy_R']:.4f}", f"{row['Win_Rate%']:.2f}",
+                    f"{row['Profit_Factor']:.4f}", f"{row['Max_DD%']:.2f}",
+                ])
+            for stat in ("mean", "std", "min", "p5", "p50", "p95", "max"):
+                agg = null_info["aggregate"]
+                nw.writerow([
+                    stat, f"{agg['Trades'][stat]:.2f}", f"{agg['Net_PnL'][stat]:.2f}",
+                    f"{agg['Expectancy_R'][stat]:.4f}", f"{agg['Win_Rate%'][stat]:.2f}",
+                    f"{agg['Profit_Factor'][stat]:.4f}", f"{agg['Max_DD%'][stat]:.2f}",
+                ])
+            nw.writerow(["baseline", baseline_run["summary"]["Trades"],
+                         f"{baseline_run['summary']['Net_PnL']:.2f}",
+                         f"{baseline_run['summary']['Expectancy_R']:.4f}",
+                         f"{baseline_run['summary']['Win_Rate%']:.2f}",
+                         f"{baseline_run['summary']['Profit_Factor']:.4f}",
+                         f"{baseline_run['summary']['Max_DD%']:.2f}"])
+            nw.writerow(["p_value_net_pnl", f"{null_info['p_values']['Net_PnL']:.4f}"])
+            nw.writerow(["p_value_expectancy_r", f"{null_info['p_values']['Expectancy_R']:.4f}"])
+        outputs["trades"] = trades_path
+        outputs["ablation_null"] = null_path
 
-            if show_ui and progress and task_id is not None:
-                elapsed = time.time() - t_start
-                bps = bars_processed / elapsed if elapsed > 0 else 0
-                curr_rss = get_current_rss_mb()
-                pk_rss = get_peak_rss_mb()
-                progress.update(
-                    task_id,
-                    description=f"[cyan]{symbol}[/] | Bars: {bars_processed:,} | {bps:.0f} bars/s | RSS: {curr_rss:.1f}MB (Peak: {pk_rss:.1f}MB)",
-                )
+        if show_ui:
+            console = Console()
+            agg = null_info["aggregate"]
+            console.print(
+                f"[bold]Matched null[/bold] ({len(seed_rows)} seeds): "
+                f"Net_PnL mean ${agg['Net_PnL']['mean']:,.2f} "
+                f"std ${agg['Net_PnL']['std']:,.2f} "
+                f"p95 ${agg['Net_PnL']['p95']:,.2f} | "
+                f"baseline ${baseline_run['summary']['Net_PnL']:,.2f} | "
+                f"p(Net_PnL)={null_info['p_values']['Net_PnL']:.4f} "
+                f"p(Expectancy_R)={null_info['p_values']['Expectancy_R']:.4f}"
+            )
 
-        # End-of-data: flush incomplete aggregates without trading on them,
-        # and force-close any open trade at the last M1 close (reason EOF)
-        # while the trades file is still open for the close callback.
-        agg.flush()
-        if bars_processed > 0:
-            engine.finalize_eof(last_close, last_ts)
-    finally:
-        trades_file.close()
-        if show_ui and progress:
-            progress.stop()
+        result = dict(baseline_run["summary"])
+        result.update({
+            "Symbol": symbol,
+            "Bars_Processed": baseline_run["bars_processed"],
+            "Invalid_Bars_Skipped": baseline_run["invalid_bars_skipped"],
+            "Duplicate_Or_Out_Of_Order_Skipped": baseline_run["duplicate_or_out_of_order_skipped"],
+            "Peak_RSS_MB": baseline_run["peak_rss_mb"],
+            "Elapsed_Sec": baseline_run["elapsed_sec"],
+            "Trades_Path": trades_path,
+            "Ablation_Null": null_info,
+            "Ablation_Null_Path": null_path,
+        })
+    else:
+        trades_path = _resolve_output_path(trades_out, run_id)
+        run = _run_single(cfg=cfg, trades_path=trades_path, label="Full", **common)
+        segments["Full"] = run
+        summary_rows.append(_summary_row("Full", symbol, run))
+        outputs["trades"] = trades_path
+        if show_ui:
+            _print_summary_table("Full", symbol, run, max_rss_mb)
+        result = dict(run["summary"])
+        result.update({
+            "Symbol": symbol,
+            "Bars_Processed": run["bars_processed"],
+            "Invalid_Bars_Skipped": run["invalid_bars_skipped"],
+            "Duplicate_Or_Out_Of_Order_Skipped": run["duplicate_or_out_of_order_skipped"],
+            "Peak_RSS_MB": run["peak_rss_mb"],
+            "Elapsed_Sec": run["elapsed_sec"],
+            "Trades_Path": trades_path,
+        })
 
-    elapsed = time.time() - t_start
-    peak_rss = get_peak_rss_mb()
-    summary = engine.summary()
-
-    with open(summary_out, "w", newline="", encoding="utf-8") as sf:
+    with open(summary_path, "w", newline="", encoding="utf-8") as sf:
         sw = csv.writer(sf)
-        sw.writerow([
-            "Symbol", "Contract_Multiplier", "Tick_Size", "Lot_Step", "Min_Qty", "Bars_Processed", "Trades", "EOF_Closed_Trades", "Rejected_RR", "Rejected_C1_Range", "Rejected_HTF_Trend", "Rejected_SL_Bounds", "Rejected_Min_SL_Bps", "Rejected_Min_TP_Bps", "Clamped_Max_Leverage", "Rejected_Min_Qty", "Invalid_Bars_Skipped", "Duplicate_Or_Out_Of_Order_Skipped", "Win_Rate%",
-            "Gross_Win_Rate%", "Gross_PnL", "Net_PnL", "Profit_Factor", "Gross_Profit_Factor",
-            "Expectancy_R", "Gross_Expectancy_R", "Max_DD%", "Worst_MAE_R",
-            "Max_Breakeven_Fee_Per_Side_bps", "Max_Breakeven_Roundtrip_bps",
-            "Peak_RSS_MB", "Elapsed_Sec",
-        ])
-        sw.writerow([
-            symbol,
-            summary.get("Contract_Multiplier", 1.0),
-            summary.get("Tick_Size", 0.0),
-            summary.get("Lot_Step", 0.0),
-            summary.get("Min_Qty", 0.0),
-            bars_processed,
-            summary["Trades"],
-            summary.get("EOF_Closed_Trades", 0),
-            summary["Rejected_RR"],
-            summary.get("Rejected_C1_Range", 0),
-            summary.get("Rejected_HTF_Trend", 0),
-            summary.get("Rejected_SL_Bounds", 0),
-            summary.get("Rejected_Min_SL_Bps", 0),
-            summary.get("Rejected_Min_TP_Bps", 0),
-            summary.get("Clamped_Max_Leverage", 0),
-            summary.get("Rejected_Min_Qty", 0),
-            agg.invalid_bars_skipped,
-            agg.duplicate_or_out_of_order_skipped,
-            f"{summary['Win_Rate%']:.2f}",
-            f"{summary.get('Gross_Win_Rate%', 0.0):.2f}",
-            f"{summary['Gross_PnL']:.2f}",
-            f"{summary['Net_PnL']:.2f}",
-            f"{summary['Profit_Factor']:.2f}",
-            f"{summary.get('Gross_Profit_Factor', 0.0):.2f}",
-            f"{summary['Expectancy_R']:.2f}",
-            f"{summary.get('Gross_Expectancy_R', 0.0):.2f}",
-            f"{summary['Max_DD%']:.2f}",
-            f"{summary.get('Worst_MAE_R', 0.0):.2f}",
-            f"{summary['Max_Breakeven_Fee_Per_Side_bps']:.2f}",
-            f"{summary.get('Max_Breakeven_Roundtrip_bps', 0.0):.2f}",
-            f"{peak_rss:.2f}",
-            f"{elapsed:.2f}",
-        ])
+        sw.writerow(_SUMMARY_COLUMNS)
+        sw.writerows(summary_rows)
 
-    if show_ui:
-        console = Console()
-        rss_style = "green" if peak_rss < max_rss_mb else "red"
-        table = Table(title=f"CRT Engine Backtest Summary - {symbol}")
-        table.add_column("Metric", style="cyan")
-        table.add_column("Value", style="magenta")
+    manifest = {
+        "run_id": run_id,
+        "created_utc": now_utc.isoformat(),
+        "git_sha": _git_sha(),
+        "config": config_dict,
+        "config_hash": config_hash,
+        "data_fingerprint": fingerprint,
+        "outputs": outputs,
+        "split": split_info,
+        "ablation_null": (
+            {
+                "seeds": list(ablation_seeds),
+                "aggregate": null_info["aggregate"],
+                "p_values": null_info["p_values"],
+                "baseline": null_info["baseline"],
+                "seed_rows": null_info["seeds"],
+                "null_trades_written": False,
+            }
+            if null_info is not None else None
+        ),
+        "headline": {
+            seg: {
+                "Trades": run["summary"]["Trades"],
+                "Net_PnL": run["summary"]["Net_PnL"],
+                "Expectancy_R": run["summary"]["Expectancy_R"],
+                "Win_Rate%": run["summary"]["Win_Rate%"],
+                "Profit_Factor": run["summary"]["Profit_Factor"],
+                "Max_DD%": run["summary"]["Max_DD%"],
+                "Bars_Processed": run["bars_processed"],
+                "Invalid_Bars_Skipped": run["invalid_bars_skipped"],
+                "Duplicate_Or_Out_Of_Order_Skipped": run["duplicate_or_out_of_order_skipped"],
+            }
+            for seg, run in segments.items()
+        },
+    }
+    with open(manifest_path, "w", encoding="utf-8") as mf:
+        json.dump(_json_safe(manifest), mf, indent=2, sort_keys=True)
+        mf.write("\n")
 
-        table.add_row("Contract Multiplier", f"{summary.get('Contract_Multiplier', 1.0):g}")
-        table.add_row("Tick Size", f"{summary.get('Tick_Size', 0.0):g}")
-        table.add_row("Lot Step", f"{summary.get('Lot_Step', 0.0):g}")
-        table.add_row("Min Qty", f"{summary.get('Min_Qty', 0.0):g}")
-        table.add_row("Bars Processed", f"{bars_processed:,}")
-        table.add_row("Trades", str(summary["Trades"]))
-        table.add_row("EOF Closed Trades", str(summary.get("EOF_Closed_Trades", 0)))
-        table.add_row("Rejected R:R", str(summary["Rejected_RR"]))
-        table.add_row("Rejected C1 Range", str(summary.get("Rejected_C1_Range", 0)))
-        table.add_row("Rejected HTF Trend", str(summary.get("Rejected_HTF_Trend", 0)))
-        table.add_row("Rejected SL Bounds", str(summary.get("Rejected_SL_Bounds", 0)))
-        table.add_row("Rejected Min SL Bps", str(summary.get("Rejected_Min_SL_Bps", 0)))
-        table.add_row("Rejected Min TP Bps", str(summary.get("Rejected_Min_TP_Bps", 0)))
-        table.add_row("Clamped Max Leverage", str(summary.get("Clamped_Max_Leverage", 0)))
-        table.add_row("Rejected Min Qty", str(summary.get("Rejected_Min_Qty", 0)))
-        table.add_row("Invalid Bars Skipped", str(agg.invalid_bars_skipped))
-        table.add_row("Duplicate/Out-of-Order Skipped", str(agg.duplicate_or_out_of_order_skipped))
-        table.add_row("Win Rate (net)", f"{summary['Win_Rate%']:.2f}%")
-        table.add_row("Win Rate (gross)", f"{summary.get('Gross_Win_Rate%', 0.0):.2f}%")
-        table.add_row("Gross PnL", f"${summary['Gross_PnL']:,.2f}")
-        table.add_row("Net PnL", f"${summary['Net_PnL']:,.2f}")
-        table.add_row("Profit Factor (net)", f"{summary['Profit_Factor']:.2f}")
-        table.add_row("Profit Factor (gross)", f"{summary.get('Gross_Profit_Factor', 0.0):.2f}")
-        table.add_row("Expectancy R (net)", f"{summary['Expectancy_R']:.2f}R")
-        table.add_row("Expectancy R (gross)", f"{summary.get('Gross_Expectancy_R', 0.0):.2f}R")
-        table.add_row("Max Drawdown", f"{summary['Max_DD%']:.2f}%")
-        table.add_row("Worst MAE", f"{summary.get('Worst_MAE_R', 0.0):.2f}R")
-        table.add_row("Max Breakeven Fee (per side)", f"{summary['Max_Breakeven_Fee_Per_Side_bps']:.2f} bps")
-        table.add_row("Max Breakeven Fee (roundtrip)", f"{summary.get('Max_Breakeven_Roundtrip_bps', 0.0):.2f} bps")
-        table.add_row("Peak RSS", f"[{rss_style}]{peak_rss:.2f} MB[/{rss_style}]")
-        table.add_row("Elapsed Time", f"{elapsed:.2f}s ({bars_processed / elapsed:.0f} bars/s)")
-
-        console.print(Panel(table, title="[bold green]Backtest Completed[/bold green]"))
-
-    result = dict(summary)
     result.update({
-        "Symbol": symbol,
-        "Bars_Processed": bars_processed,
-        "Invalid_Bars_Skipped": agg.invalid_bars_skipped,
-        "Duplicate_Or_Out_Of_Order_Skipped": agg.duplicate_or_out_of_order_skipped,
-        "Peak_RSS_MB": peak_rss,
-        "Elapsed_Sec": elapsed,
+        "Run_Id": run_id,
+        "Config_Hash": config_hash,
+        "Manifest_Path": manifest_path,
+        "Summary_Path": summary_path,
     })
     return result
 
 
+def _parse_ablation_seeds(raw: Optional[str]) -> Optional[list]:
+    if raw is None:
+        return None
+    seeds = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        seeds.append(int(part))  # ValueError propagates: fail loud
+    if not seeds:
+        raise ValueError("--ablation-seeds must contain at least one integer seed")
+    return seeds
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="CRT Engine High-Performance Backtester")
-    parser.add_argument("--data", required=True, help="Path to M1 Parquet file")
+    parser.add_argument(
+        "--data", required=True,
+        help=(
+            "Path to M1 Parquet file. Every run writes a manifest JSON "
+            "next to the summary with config hash, git SHA, and a "
+            "streamed SHA-256 data fingerprint (hashing adds IO time "
+            "proportional to file size). Outputs never overwrite: "
+            "existing files get a _<run_id> suffix."
+        ),
+    )
     parser.add_argument(
         "--symbol",
         default="GENERIC",
@@ -425,6 +941,39 @@ def main() -> None:
     parser.add_argument("--ablation-random-entry", action="store_true")
     parser.add_argument("--ablation-seed", type=int, default=42)
     parser.add_argument("--ablation-prob", type=float, default=0.05)
+    parser.add_argument(
+        "--ablation-matched-entry", action="store_true",
+        help=(
+            "Matched random-entry null (requires --ablation-random-entry, "
+            "v2 only): baseline triggers/conditions, seeded direction "
+            "flip with mirrored SL/TP geometry at the entry point"
+        ),
+    )
+    parser.add_argument(
+        "--ablation-seeds", default=None,
+        help=(
+            "Comma-separated seeds, e.g. '42,43,44'. Implies matched "
+            "ablation: runs baseline once plus one matched-null run per "
+            "seed, writes <summary>_ablation_null.csv with the null "
+            "distribution and empirical p-values. Null trades are not "
+            "written. Cannot combine with --split-ratio."
+        ),
+    )
+    parser.add_argument(
+        "--split-ratio", type=float, default=0.0,
+        help=(
+            "Train/OOS timespan split in (0,1), e.g. 0.7. Summary gains "
+            "Train/OOS rows; trades files are suffixed _train/_oos"
+        ),
+    )
+    parser.add_argument(
+        "--split-warmup-days", type=float, default=0.0,
+        help=(
+            "OOS warmup days before the split boundary: aggregator/EMA/"
+            "fractals warm with entries suppressed until the boundary "
+            "(0 = OOS cold-starts at the boundary)"
+        ),
+    )
     parser.add_argument("--sl-buffer", type=float, default=0.0, help="Stop-loss tick buffer beyond sweep extreme")
     parser.add_argument("--min-c1-range-bps", type=float, default=0.0)
     parser.add_argument("--htf-trend-filter", action="store_true")
@@ -435,8 +984,8 @@ def main() -> None:
     parser.add_argument("--slippage-bps", type=float, default=0.5, help="Slippage bps per side")
     parser.add_argument("--zero-friction", action="store_true", help="Zero out fees and slippage")
     parser.add_argument("--max-rss-mb", type=float, default=120.0, help="Strict peak OS RSS memory budget in MB")
-    parser.add_argument("--trades-out", default="./output/crt_trades.csv", help="Path to write trade logs CSV")
-    parser.add_argument("--summary-out", default="./output/crt_summary.csv", help="Path to write summary metrics CSV")
+    parser.add_argument("--trades-out", default="./output/crt_trades.csv", help="Path to write trade logs CSV (non-overwriting)")
+    parser.add_argument("--summary-out", default="./output/crt_summary.csv", help="Path to write summary metrics CSV (non-overwriting; manifest JSON alongside)")
 
     args = parser.parse_args()
     run_backtest(
@@ -474,6 +1023,10 @@ def main() -> None:
         ablation_random_entry=args.ablation_random_entry,
         ablation_seed=args.ablation_seed,
         ablation_prob=args.ablation_prob,
+        ablation_matched_entry=args.ablation_matched_entry,
+        ablation_seeds=_parse_ablation_seeds(args.ablation_seeds),
+        split_ratio=args.split_ratio,
+        split_warmup_days=args.split_warmup_days,
     )
 
 
