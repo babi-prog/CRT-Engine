@@ -378,6 +378,23 @@ class _BaseStreamingCRTEngine:
         "_tz_cache_hour",
         "_ny_offset_min",
         "_london_offset_min",
+        # Funnel audit counters (spec section 10.1): scalar stage counts,
+        # non-increasing along any single entry path.
+        "funnel_4h_closes",
+        "funnel_pairs_evaluated",
+        "funnel_sweep_geometry_pass",
+        "funnel_c1_range_pass",
+        "funnel_htf_pass",
+        "funnel_session_pass",
+        "funnel_sl_bounds_pass",
+        "funnel_bps_gates_pass",
+        "funnel_rr_pass",
+        "funnel_entries_opened",
+        "funnel_limit_pended",
+        "funnel_limit_filled",
+        "funnel_limit_cancelled",
+        "funnel_mss_armed",
+        "funnel_mss_confirmed",
     )
 
     def __init__(
@@ -459,12 +476,47 @@ class _BaseStreamingCRTEngine:
         self._tz_cache_hour: int = -1
         self._ny_offset_min: int = 0
         self._london_offset_min: int = 0
+        # Funnel audit stage counters. Definitions (entry-path order):
+        # 4h_closes: closed 4H bars delivered to the engine.
+        # pairs_evaluated: v2 C1/C2 pairs passing the flat/corrupt guard.
+        # sweep_geometry_pass: one side swept + C2 close inside C1.
+        # c1_range_pass / htf_pass: respective v2 filters passed (counted
+        #   even when the filter is disabled, so stages reconcile).
+        # session_pass: entry-time session gate passed (c3_open at
+        #   evaluate, limit modes at fill, ltf_mss at pending open, v1 at
+        #   MSS confirm, unmatched ablation at trigger).
+        # sl_bounds_pass / bps_gates_pass / rr_pass: first successful
+        #   check per setup (limit-fill bps rechecks are not recounted).
+        # entries_opened: _open_trade succeeded. limit_pended/filled/
+        #   cancelled: WAITING_LIMIT lifecycle. mss_armed/confirmed:
+        #   WAITING_LTF_MSS entered / MSS confirmed (v1: swept / confirm).
+        self.funnel_4h_closes: int = 0
+        self.funnel_pairs_evaluated: int = 0
+        self.funnel_sweep_geometry_pass: int = 0
+        self.funnel_c1_range_pass: int = 0
+        self.funnel_htf_pass: int = 0
+        self.funnel_session_pass: int = 0
+        self.funnel_sl_bounds_pass: int = 0
+        self.funnel_bps_gates_pass: int = 0
+        self.funnel_rr_pass: int = 0
+        self.funnel_entries_opened: int = 0
+        self.funnel_limit_pended: int = 0
+        self.funnel_limit_filled: int = 0
+        self.funnel_limit_cancelled: int = 0
+        self.funnel_mss_armed: int = 0
+        self.funnel_mss_confirmed: int = 0
 
     @property
     def equity(self) -> float:
         return self._current_equity
 
     def _clear_pending(self) -> None:
+        if self.state == "WAITING_LIMIT":
+            # Limit setup expired/invalidated/consumed without a fill
+            # (sweep breach, 4H rollover, weekend gap, fill-time gate
+            # failure, warmup boundary, EOF). Successful fills set
+            # IN_TRADE directly and never pass through here.
+            self.funnel_limit_cancelled += 1
         self.state = "IDLE"
         self.limit_price = 0.0
         self._pending_side = None
@@ -590,6 +642,7 @@ class _BaseStreamingCRTEngine:
 
         self.state = "IN_TRADE"
         self._pending_side = None
+        self.funnel_entries_opened += 1
         return True
 
     def _record_equity(self, equity: float) -> None:
@@ -942,6 +995,21 @@ class _BaseStreamingCRTEngine:
                 "Max_Breakeven_Fee_bps": be_fee_per_side_bps,
                 "Max_Breakeven_Fee_Per_Side_bps": be_fee_per_side_bps,
                 "Max_Breakeven_Roundtrip_bps": be_fee_roundtrip_bps,
+                "Funnel_4H_Closes": self.funnel_4h_closes,
+                "Funnel_Pairs_Evaluated": self.funnel_pairs_evaluated,
+                "Funnel_Sweep_Geometry_Pass": self.funnel_sweep_geometry_pass,
+                "Funnel_C1_Range_Pass": self.funnel_c1_range_pass,
+                "Funnel_HTF_Pass": self.funnel_htf_pass,
+                "Funnel_Session_Pass": self.funnel_session_pass,
+                "Funnel_SL_Bounds_Pass": self.funnel_sl_bounds_pass,
+                "Funnel_BPS_Gates_Pass": self.funnel_bps_gates_pass,
+                "Funnel_RR_Pass": self.funnel_rr_pass,
+                "Funnel_Entries_Opened": self.funnel_entries_opened,
+                "Funnel_Limit_Pended": self.funnel_limit_pended,
+                "Funnel_Limit_Filled": self.funnel_limit_filled,
+                "Funnel_Limit_Cancelled": self.funnel_limit_cancelled,
+                "Funnel_MSS_Armed": self.funnel_mss_armed,
+                "Funnel_MSS_Confirmed": self.funnel_mss_confirmed,
             }
         )
 
@@ -1026,6 +1094,8 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
             return
         if step_res.bar_skipped:
             return
+        if step_res.closed_4h is not None:
+            self.funnel_4h_closes += 1
 
         if step_res.large_gap:
             # Weekend-scale break: pending/swept state, fractals, and the
@@ -1094,17 +1164,20 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
         if not self._check_sl_bounds(sl_dist):
             self._clear_pending()
             return
+        self.funnel_sl_bounds_pass += 1
 
         tp_dist = abs(tp1 - entry)
         if not self._check_bps_gates(entry, sl_dist, tp_dist):
             self._clear_pending()
             return
+        self.funnel_bps_gates_pass += 1
 
         effective_rr = self._effective_rr(side, entry, sl_dist, tp1, tp2)
         if effective_rr < self.cfg.min_rr:
             self.rejected_rr_count += 1
             self._clear_pending()
             return
+        self.funnel_rr_pass += 1
 
         self._open_trade(side, entry, sl, tp1, tp2, sl_dist, effective_rr, m1_bar.ts_open)
 
@@ -1153,6 +1226,7 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
             effective_rr,
             m1_bar.ts_open,
         ):
+            self.funnel_limit_filled += 1
             # Limit fill intrabar: SL-only evaluation on the fill bar.
             self._resolve_entry_bar(m1_bar, fill_at_open=False)
 
@@ -1162,6 +1236,10 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
         if self.purge_extreme is None:
             self._clear_pending()
             return
+        # _confirm_mss is only reached after the session gate in
+        # _process_closed_5m passed.
+        self.funnel_mss_confirmed += 1
+        self.funnel_session_pass += 1
 
         if side == "SHORT":
             sl = self.purge_extreme + self.cfg.sl_buffer_pts
@@ -1201,11 +1279,13 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
         if not self._check_sl_bounds(sl_dist):
             self._clear_pending()
             return
+        self.funnel_sl_bounds_pass += 1
 
         tp_dist = abs(tp1 - limit_price)
         if not self._check_bps_gates(limit_price, sl_dist, tp_dist):
             self._clear_pending()
             return
+        self.funnel_bps_gates_pass += 1
 
         tp_mode = self.cfg.tp_mode
         if tp_mode == "static_tp1":
@@ -1222,6 +1302,7 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
             self.rejected_rr_count += 1
             self._clear_pending()
             return
+        self.funnel_rr_pass += 1
 
         self.limit_price = limit_price
         self._pending_side = side
@@ -1230,6 +1311,7 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
         self._pending_tp2 = tp2
         self._planned_rr = effective_rr
         self.state = "WAITING_LIMIT"
+        self.funnel_limit_pended += 1
 
     def _process_closed_5m(self, m5: Bar, htf_levels: Optional[HTFLevels]) -> None:
         if self._prev_5m_close is None:
@@ -1284,9 +1366,11 @@ class StreamingCRTState(_BaseStreamingCRTEngine):
             if sweep_bear:
                 self.state = "SWEPT_BEAR"
                 self.purge_extreme = m5.high
+                self.funnel_mss_armed += 1
             elif sweep_bull:
                 self.state = "SWEPT_BULL"
                 self.purge_extreme = m5.low
+                self.funnel_mss_armed += 1
 
         if self.state == "SWEPT_BEAR":
             if sweep_bull:
@@ -1446,6 +1530,8 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         # only flips direction at the entry point.
         is_ablation = self.ablation_random_entry and not self.ablation_matched_entry
         is_ltf_mss = self.cfg.entry_mode == "ltf_mss" and not is_ablation
+        if step_res.closed_4h is not None:
+            self.funnel_4h_closes += 1
 
         if step_res.large_gap:
             # Weekend-scale break: no C1/C2 pair may bridge the gap. The
@@ -1573,6 +1659,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         # 1. Flat / Corrupt Bar Guard FIRST (silent return, do NOT increment rejected_c1_range)
         if c1.open <= 0.0 or c1.high <= c1.low or c2.open <= 0.0 or c2.high <= c2.low:
             return
+        self.funnel_pairs_evaluated += 1
 
         # 2. Valid CRT Sweep Geometry SECOND (must pass BEFORE C1 range check)
         c1_high = c1.high
@@ -1582,12 +1669,14 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         closed_inside = c1_low < c2.close < c1_high
         if not ((swept_high ^ swept_low) and closed_inside):
             return
+        self.funnel_sweep_geometry_pass += 1
 
         # 3. C1 Range Filter THIRD (now tallies ONLY true CRT sweeps failing range floor)
         c1_range_bps = ((c1_high - c1_low) / c1.open) * 10000.0
         if c1_range_bps < self.min_c1_range_bps:
             self.rejected_c1_range_count += 1
             return
+        self.funnel_c1_range_pass += 1
 
         c1_eq = (c1_high + c1_low) * 0.5
 
@@ -1598,6 +1687,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             ):
                 self.rejected_htf_trend_count += 1
                 return
+        self.funnel_htf_pass += 1
 
         if self.cfg.entry_mode == "ltf_mss":
             # Anchor fractals strictly to the active C3 manipulation structure (cannot trigger in 1st C3 M5 bar)
@@ -1618,10 +1708,13 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self._planned_rr = 0.0
             self.limit_price = 0.0
             self.state = "WAITING_LTF_MSS"
+            self.funnel_mss_armed += 1
             return
 
         if self.cfg.entry_mode == "c3_open" and not self._in_session(m1_bar.ts_open):
             return
+        if self.cfg.entry_mode == "c3_open":
+            self.funnel_session_pass += 1
 
         if swept_high:
             side = "SHORT"
@@ -1642,10 +1735,12 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             return
         if not self._check_sl_bounds(sl_dist):
             return
+        self.funnel_sl_bounds_pass += 1
 
         tp_dist = abs(tp1 - entry_ref)
         if not self._check_bps_gates(entry_ref, sl_dist, tp_dist):
             return
+        self.funnel_bps_gates_pass += 1
 
         geom_ok = (sl < entry_ref < tp1 < tp2) if side == "LONG" else (sl > entry_ref > tp1 > tp2)
         if not geom_ok:
@@ -1657,6 +1752,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         if rr_tp1 < self.cfg.min_rr:
             self.rejected_rr_count += 1
             return
+        self.funnel_rr_pass += 1
 
         if self.cfg.entry_mode == "c3_open":
             side, sl, tp1, tp2 = self._matched_flip(side, entry_ref, sl, tp1, tp2)
@@ -1670,6 +1766,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         self._pending_tp2 = tp2
         self._planned_rr = rr_tp1
         self.state = "WAITING_LIMIT"
+        self.funnel_limit_pended += 1
 
     def _process_waiting_ltf_mss(self, m1_bar: Bar) -> None:
         side = self._pending_side
@@ -1717,6 +1814,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
                 ):
                     self._pending_sl = self._manip_swing_low - self.cfg.sl_buffer_pts
                     self.state = "PENDING_LTF_OPEN"
+                    self.funnel_mss_confirmed += 1
                     return
             else:
                 f_low = self.m5_aggregator.last_fractal_low
@@ -1730,6 +1828,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
                 ):
                     self._pending_sl = self._manip_swing_high + self.cfg.sl_buffer_pts
                     self.state = "PENDING_LTF_OPEN"
+                    self.funnel_mss_confirmed += 1
                     return
 
     def _process_random_ablation_5m(self, m5: Bar) -> None:
@@ -1741,6 +1840,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             return
         if not self._in_session(m5.ts_open):
             return
+        self.funnel_session_pass += 1
 
         if self.htf_trend_filter:
             if self.htf_ema_val <= 0.0:
@@ -1785,6 +1885,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         if not self._in_session(m1_bar.ts_open):
             self._clear_pending()
             return
+        self.funnel_session_pass += 1
 
         entry = m1_bar.open
         sl = self._pending_sl
@@ -1815,11 +1916,13 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
         if not self._check_sl_bounds(sl_dist):
             self._clear_pending()
             return
+        self.funnel_sl_bounds_pass += 1
 
         tp_dist = abs(tp1 - entry)
         if not self._check_bps_gates(entry, sl_dist, tp_dist):
             self._clear_pending()
             return
+        self.funnel_bps_gates_pass += 1
 
         geom_ok = (sl < entry < tp1 < tp2) if side == "LONG" else (sl > entry > tp1 > tp2)
         if not geom_ok:
@@ -1831,6 +1934,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self.rejected_rr_count += 1
             self._clear_pending()
             return
+        self.funnel_rr_pass += 1
 
         # 3. Fill at the bar open: the position is live for the whole
         # bar, so full SL-before-TP entry-bar resolution applies. The
@@ -1861,6 +1965,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
 
         if not self._in_session(m1_bar.ts_open):
             return
+        self.funnel_session_pass += 1
 
         # Fill at exact OEZ price; SL-only evaluation on the fill bar
         # (fill-then-stop if the bar touched both limit and stop, TP
@@ -1891,6 +1996,7 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self._planned_rr,
             m1_bar.ts_open,
         ):
+            self.funnel_limit_filled += 1
             self._resolve_entry_bar(m1_bar, fill_at_open=False)
 
 

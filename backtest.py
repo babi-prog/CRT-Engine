@@ -117,7 +117,16 @@ _SUMMARY_COLUMNS = [
     "Expectancy_R", "Gross_Expectancy_R", "Max_DD%", "Worst_MAE_R",
     "Max_Breakeven_Fee_Per_Side_bps", "Max_Breakeven_Roundtrip_bps",
     "Peak_RSS_MB", "Elapsed_Sec",
+    # Funnel audit stage counters (spec section 10.1)
+    "Funnel_4H_Closes", "Funnel_Pairs_Evaluated",
+    "Funnel_Sweep_Geometry_Pass", "Funnel_C1_Range_Pass", "Funnel_HTF_Pass",
+    "Funnel_Session_Pass", "Funnel_SL_Bounds_Pass", "Funnel_BPS_Gates_Pass",
+    "Funnel_RR_Pass", "Funnel_Entries_Opened", "Funnel_Limit_Pended",
+    "Funnel_Limit_Filled", "Funnel_Limit_Cancelled", "Funnel_MSS_Armed",
+    "Funnel_MSS_Confirmed",
 ]
+
+_FUNNEL_COLUMNS = [c for c in _SUMMARY_COLUMNS if c.startswith("Funnel_")]
 
 _NULL_METRICS = ("Trades", "Net_PnL", "Expectancy_R", "Win_Rate%", "Profit_Factor", "Max_DD%")
 
@@ -294,7 +303,7 @@ def _summary_row(segment: str, symbol: str, run: dict) -> list:
         f"{s.get('Max_Breakeven_Roundtrip_bps', 0.0):.2f}",
         f"{run['peak_rss_mb']:.2f}",
         f"{run['elapsed_sec']:.2f}",
-    ]
+    ] + [s.get(c, 0) for c in _FUNNEL_COLUMNS]
 
 
 def _print_summary_table(segment: str, symbol: str, run: dict, max_rss_mb: float) -> None:
@@ -333,6 +342,13 @@ def _print_summary_table(segment: str, symbol: str, run: dict, max_rss_mb: float
     table.add_row("Worst MAE", f"{s.get('Worst_MAE_R', 0.0):.2f}R")
     table.add_row("Max Breakeven Fee (per side)", f"{s['Max_Breakeven_Fee_Per_Side_bps']:.2f} bps")
     table.add_row("Max Breakeven Fee (roundtrip)", f"{s.get('Max_Breakeven_Roundtrip_bps', 0.0):.2f} bps")
+    # Compact funnel section: stage counts in entry-path order.
+    table.add_row("Funnel 4H Closes / Pairs", f"{s.get('Funnel_4H_Closes', 0)} / {s.get('Funnel_Pairs_Evaluated', 0)}")
+    table.add_row("Funnel Geometry/C1/HTF", f"{s.get('Funnel_Sweep_Geometry_Pass', 0)} / {s.get('Funnel_C1_Range_Pass', 0)} / {s.get('Funnel_HTF_Pass', 0)}")
+    table.add_row("Funnel Session/SL/BPS/RR", f"{s.get('Funnel_Session_Pass', 0)} / {s.get('Funnel_SL_Bounds_Pass', 0)} / {s.get('Funnel_BPS_Gates_Pass', 0)} / {s.get('Funnel_RR_Pass', 0)}")
+    table.add_row("Funnel Entries Opened", str(s.get("Funnel_Entries_Opened", 0)))
+    table.add_row("Funnel Limit Pend/Fill/Cancel", f"{s.get('Funnel_Limit_Pended', 0)} / {s.get('Funnel_Limit_Filled', 0)} / {s.get('Funnel_Limit_Cancelled', 0)}")
+    table.add_row("Funnel MSS Armed/Confirmed", f"{s.get('Funnel_MSS_Armed', 0)} / {s.get('Funnel_MSS_Confirmed', 0)}")
     table.add_row("Peak RSS", f"[{rss_style}]{run['peak_rss_mb']:.2f} MB[/{rss_style}]")
     elapsed = run["elapsed_sec"]
     table.add_row("Elapsed Time", f"{elapsed:.2f}s ({run['bars_processed'] / elapsed:.0f} bars/s)" if elapsed > 0 else "0.00s")

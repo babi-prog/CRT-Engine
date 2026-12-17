@@ -102,6 +102,12 @@ def test_e2e_synthetic_multiday_parquet_and_csv_schemas(tmp_path):
         "Expectancy_R", "Gross_Expectancy_R", "Max_DD%", "Worst_MAE_R",
         "Max_Breakeven_Fee_Per_Side_bps", "Max_Breakeven_Roundtrip_bps",
         "Peak_RSS_MB", "Elapsed_Sec",
+        "Funnel_4H_Closes", "Funnel_Pairs_Evaluated",
+        "Funnel_Sweep_Geometry_Pass", "Funnel_C1_Range_Pass", "Funnel_HTF_Pass",
+        "Funnel_Session_Pass", "Funnel_SL_Bounds_Pass", "Funnel_BPS_Gates_Pass",
+        "Funnel_RR_Pass", "Funnel_Entries_Opened", "Funnel_Limit_Pended",
+        "Funnel_Limit_Filled", "Funnel_Limit_Cancelled", "Funnel_MSS_Armed",
+        "Funnel_MSS_Confirmed",
     ]
     with open(zero_summary, "r", encoding="utf-8") as f:
         reader = csv.reader(f)
