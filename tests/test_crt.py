@@ -90,6 +90,7 @@ def test_e2e_synthetic_multiday_parquet_and_csv_schemas(tmp_path):
         "Entry_Price", "Exit_Price", "SL_Price", "TP1_Price", "TP2_Price", "Qty",
         "Planned_RR", "TP1_Hit", "Exit_Reason", "Gross_PnL", "Net_PnL", "R_Multiple",
         "Gross_R_Multiple", "MAE_R", "MFE_R",
+        "HTF_Depth", "Bias_Score", "Pool_Kind", "Sweep_Depth_Bps", "FVG_TF",
     ]
     with open(zero_trades, "r", encoding="utf-8") as f:
         reader = csv.reader(f)
@@ -108,6 +109,9 @@ def test_e2e_synthetic_multiday_parquet_and_csv_schemas(tmp_path):
         "Funnel_RR_Pass", "Funnel_Entries_Opened", "Funnel_Limit_Pended",
         "Funnel_Limit_Filled", "Funnel_Limit_Cancelled", "Funnel_MSS_Armed",
         "Funnel_MSS_Confirmed",
+        "Rejected_V3_Session", "Rejected_V3_Bias", "Rejected_V3_HTF_Range",
+        "Rejected_V3_POE", "Rejected_V3_Displacement", "Rejected_V3_No_FVG",
+        "Rejected_V3_Friction_Floors", "Rejected_V3_SL_Too_Wide",
     ]
     with open(zero_summary, "r", encoding="utf-8") as f:
         reader = csv.reader(f)

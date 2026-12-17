@@ -431,13 +431,13 @@ class MultiTimeframeAggregator:
                     if close < fvg.bottom:
                         fvg.mitigated = True
                         fvg.invalidated = True
-                    elif close <= fvg.ce:
+                    elif close <= (fvg.top + fvg.bottom) * 0.5:
                         fvg.mitigated = True
                 else:
                     if close > fvg.top:
                         fvg.mitigated = True
                         fvg.invalidated = True
-                    elif close >= fvg.ce:
+                    elif close >= (fvg.top + fvg.bottom) * 0.5:
                         fvg.mitigated = True
 
     # -- daily / weekly scalars ----------------------------------------------

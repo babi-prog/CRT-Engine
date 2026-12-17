@@ -124,8 +124,13 @@ _SUMMARY_COLUMNS = [
     "Funnel_RR_Pass", "Funnel_Entries_Opened", "Funnel_Limit_Pended",
     "Funnel_Limit_Filled", "Funnel_Limit_Cancelled", "Funnel_MSS_Armed",
     "Funnel_MSS_Confirmed",
+    # V3 gate rejection counters (0 for V1/V2 runs)
+    "Rejected_V3_Session", "Rejected_V3_Bias", "Rejected_V3_HTF_Range",
+    "Rejected_V3_POE", "Rejected_V3_Displacement", "Rejected_V3_No_FVG",
+    "Rejected_V3_Friction_Floors", "Rejected_V3_SL_Too_Wide",
 ]
 
+_V3_COLUMNS = [c for c in _SUMMARY_COLUMNS if c.startswith("Rejected_V3_")]
 _FUNNEL_COLUMNS = [c for c in _SUMMARY_COLUMNS if c.startswith("Funnel_")]
 
 _NULL_METRICS = ("Trades", "Net_PnL", "Expectancy_R", "Win_Rate%", "Profit_Factor", "Max_DD%")
@@ -303,7 +308,7 @@ def _summary_row(segment: str, symbol: str, run: dict) -> list:
         f"{s.get('Max_Breakeven_Roundtrip_bps', 0.0):.2f}",
         f"{run['peak_rss_mb']:.2f}",
         f"{run['elapsed_sec']:.2f}",
-    ] + [s.get(c, 0) for c in _FUNNEL_COLUMNS]
+    ] + [s.get(c, 0) for c in _FUNNEL_COLUMNS] + [s.get(c, 0) for c in _V3_COLUMNS]
 
 
 def _print_summary_table(segment: str, symbol: str, run: dict, max_rss_mb: float) -> None:
@@ -349,6 +354,10 @@ def _print_summary_table(segment: str, symbol: str, run: dict, max_rss_mb: float
     table.add_row("Funnel Entries Opened", str(s.get("Funnel_Entries_Opened", 0)))
     table.add_row("Funnel Limit Pend/Fill/Cancel", f"{s.get('Funnel_Limit_Pended', 0)} / {s.get('Funnel_Limit_Filled', 0)} / {s.get('Funnel_Limit_Cancelled', 0)}")
     table.add_row("Funnel MSS Armed/Confirmed", f"{s.get('Funnel_MSS_Armed', 0)} / {s.get('Funnel_MSS_Confirmed', 0)}")
+    if any(s.get(c, 0) for c in _V3_COLUMNS):
+        table.add_row("V3 Rejected Sess/Bias/Range", f"{s.get('Rejected_V3_Session', 0)} / {s.get('Rejected_V3_Bias', 0)} / {s.get('Rejected_V3_HTF_Range', 0)}")
+        table.add_row("V3 Rejected POE/Disp/FVG", f"{s.get('Rejected_V3_POE', 0)} / {s.get('Rejected_V3_Displacement', 0)} / {s.get('Rejected_V3_No_FVG', 0)}")
+        table.add_row("V3 Rejected Friction/SLWide", f"{s.get('Rejected_V3_Friction_Floors', 0)} / {s.get('Rejected_V3_SL_Too_Wide', 0)}")
     table.add_row("Peak RSS", f"[{rss_style}]{run['peak_rss_mb']:.2f} MB[/{rss_style}]")
     elapsed = run["elapsed_sec"]
     table.add_row("Elapsed Time", f"{elapsed:.2f}s ({run['bars_processed'] / elapsed:.0f} bars/s)" if elapsed > 0 else "0.00s")
@@ -388,6 +397,7 @@ def _run_single(
             "Entry_Price", "Exit_Price", "SL_Price", "TP1_Price", "TP2_Price", "Qty",
             "Planned_RR", "TP1_Hit", "Exit_Reason", "Gross_PnL", "Net_PnL", "R_Multiple",
             "Gross_R_Multiple", "MAE_R", "MFE_R",
+            "HTF_Depth", "Bias_Score", "Pool_Kind", "Sweep_Depth_Bps", "FVG_TF",
         ])
 
     def on_trade_close(rec: ClosedTradeRecord) -> None:
@@ -401,6 +411,8 @@ def _run_single(
             rec.exit_reason, f"{rec.gross_pnl:.2f}", f"{rec.net_pnl:.2f}",
             f"{rec.r_multiple:.2f}", f"{rec.gross_r_multiple:.2f}",
             f"{rec.mae_r:.2f}", f"{rec.mfe_r:.2f}",
+            f"{rec.htf_depth:.3f}", f"{rec.bias_score:.2f}", rec.pool_kind,
+            f"{rec.sweep_depth_bps:.2f}", rec.fvg_tf,
         ])
         trades_file.flush()
 
@@ -545,6 +557,17 @@ def run_backtest(
     ablation_seeds: Optional[list] = None,
     split_ratio: float = 0.0,
     split_warmup_days: float = 0.0,
+    v3_no_killzone: bool = False,
+    v3_no_bias: bool = False,
+    v3_no_poe: bool = False,
+    v3_no_fvg: bool = False,
+    v3_no_friction_floors: bool = False,
+    v3_raw_stop: bool = False,
+    v3_fvg_entry: str = "edge",
+    v3_sl_floor_bps: float = 15.0,
+    v3_tp1_floor_bps: float = 20.0,
+    v3_sweep_min_bps: float = 2.0,
+    v3_time_stop_hours: float = 8.0,
 ) -> dict:
     """Run a backtest (plain, train/OOS split, or matched-null multi-seed).
 
@@ -618,6 +641,17 @@ def run_backtest(
         ablation_seed=ablation_seed,
         ablation_prob=ablation_prob,
         ablation_matched_entry=ablation_matched_entry,
+        v3_no_killzone=v3_no_killzone,
+        v3_no_bias=v3_no_bias,
+        v3_no_poe=v3_no_poe,
+        v3_no_fvg=v3_no_fvg,
+        v3_no_friction_floors=v3_no_friction_floors,
+        v3_raw_stop=v3_raw_stop,
+        v3_fvg_entry=v3_fvg_entry,
+        v3_sl_floor_bps=v3_sl_floor_bps,
+        v3_tp1_floor_bps=v3_tp1_floor_bps,
+        v3_sweep_min_bps=v3_sweep_min_bps,
+        v3_time_stop_hours=v3_time_stop_hours,
     )
     symbol = cfg.symbol
 
@@ -928,23 +962,24 @@ def main() -> None:
     parser.add_argument("--ny-anchor-offset", type=int, default=0, help="NY anchor hour offset (0-23)")
     parser.add_argument(
         "--session-filter",
-        choices=["all", "ny", "london_ny"],
+        choices=["all", "ny", "london_ny", "kz_xau"],
         default="all",
         help=(
             "Session killzone filter for trade entries, in exchange-local "
             "time (DST-aware): ny = 09:30-12:30 America/New_York; "
-            "london_ny adds 08:00-11:00 Europe/London"
+            "london_ny adds 08:00-11:00 Europe/London; kz_xau = tighter "
+            "killzones (London 08:00-10:00, NY 09:30-11:30)"
         ),
     )
     parser.add_argument(
         "--crt-model",
-        choices=["v1_mss", "v2_3candle"],
+        choices=["v1_mss", "v2_3candle", "v3_htf"],
         default="v1_mss",
-        help="CRT engine model version",
+        help="CRT engine model version (v3_htf = HTF bias/POE/FVG-limit, use --entry-mode fvg_limit --session-filter london_ny --min-rr 1.5)",
     )
     parser.add_argument(
         "--entry-mode",
-        choices=["c3_open", "wick_oez", "ltf_mss", "market", "retrace_50"],
+        choices=["c3_open", "wick_oez", "ltf_mss", "market", "retrace_50", "fvg_limit"],
         default="market",
         help="Trade entry execution mode",
     )
@@ -961,7 +996,7 @@ def main() -> None:
         "--ablation-matched-entry", action="store_true",
         help=(
             "Matched random-entry null (requires --ablation-random-entry, "
-            "v2 only): baseline triggers/conditions, seeded direction "
+            "v2/v3): baseline triggers/conditions, seeded direction "
             "flip with mirrored SL/TP geometry at the entry point"
         ),
     )
@@ -990,6 +1025,17 @@ def main() -> None:
             "(0 = OOS cold-starts at the boundary)"
         ),
     )
+    parser.add_argument("--v3-no-killzone", action="store_true", help="V3 ablation: disable G1 session gate")
+    parser.add_argument("--v3-no-bias", action="store_true", help="V3 ablation: disable G2 HTF bias/depth gate")
+    parser.add_argument("--v3-no-poe", action="store_true", help="V3 ablation: disable G3 pool sweep/displacement gate")
+    parser.add_argument("--v3-no-fvg", action="store_true", help="V3 ablation: disable G3b FVG gate (entry at swept C1 edge)")
+    parser.add_argument("--v3-no-friction-floors", action="store_true", help="V3 ablation: disable G4 bps floors")
+    parser.add_argument("--v3-raw-stop", action="store_true", help="V3 ablation: raw C2 extreme stop instead of pool-anchored")
+    parser.add_argument("--v3-fvg-entry", choices=["edge", "ce"], default="edge", help="V3 FVG limit at near edge or 50%% CE")
+    parser.add_argument("--v3-sl-floor-bps", type=float, default=15.0)
+    parser.add_argument("--v3-tp1-floor-bps", type=float, default=20.0)
+    parser.add_argument("--v3-sweep-min-bps", type=float, default=2.0)
+    parser.add_argument("--v3-time-stop-hours", type=float, default=8.0)
     parser.add_argument("--sl-buffer", type=float, default=0.0, help="Stop-loss tick buffer beyond sweep extreme")
     parser.add_argument("--min-c1-range-bps", type=float, default=0.0)
     parser.add_argument("--htf-trend-filter", action="store_true")
@@ -1043,6 +1089,17 @@ def main() -> None:
         ablation_seeds=_parse_ablation_seeds(args.ablation_seeds),
         split_ratio=args.split_ratio,
         split_warmup_days=args.split_warmup_days,
+        v3_no_killzone=args.v3_no_killzone,
+        v3_no_bias=args.v3_no_bias,
+        v3_no_poe=args.v3_no_poe,
+        v3_no_fvg=args.v3_no_fvg,
+        v3_no_friction_floors=args.v3_no_friction_floors,
+        v3_raw_stop=args.v3_raw_stop,
+        v3_fvg_entry=args.v3_fvg_entry,
+        v3_sl_floor_bps=args.v3_sl_floor_bps,
+        v3_tp1_floor_bps=args.v3_tp1_floor_bps,
+        v3_sweep_min_bps=args.v3_sweep_min_bps,
+        v3_time_stop_hours=args.v3_time_stop_hours,
     )
 
 
