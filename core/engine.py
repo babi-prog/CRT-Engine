@@ -20,6 +20,9 @@ from core.aggregator import (
     _is_m5_last_minute,
 )
 from core.instruments import get_instrument_spec
+from core.bias import HTFBias
+from core.liquidity import LiquidityMap
+from core.timeframes import MultiTimeframeAggregator
 
 
 class SummaryDict(dict):
@@ -71,40 +74,67 @@ class CRTConfig:
     # count is matched at trigger level; in-trade blocking can cause
     # small count divergence vs baseline because exit timing differs.
     ablation_matched_entry: bool = False
+    # V3.0 (crt_model="v3_htf") gate toggles + parameters. Defaults are
+    # the amended V3.0 design (spec section 11): london_ny session,
+    # pool-anchored stop, pool targets, low bps sanity floors.
+    v3_no_killzone: bool = False
+    v3_no_bias: bool = False
+    v3_no_poe: bool = False
+    v3_no_fvg: bool = False
+    v3_no_friction_floors: bool = False
+    v3_raw_stop: bool = False
+    v3_fvg_entry: str = "edge"  # "edge" (near edge) or "ce" (50%)
+    v3_sl_floor_bps: float = 15.0
+    v3_tp1_floor_bps: float = 20.0
+    v3_sweep_min_bps: float = 2.0
+    v3_time_stop_hours: float = 8.0
 
     def __post_init__(self) -> None:
         # Normalize + validate the instrument symbol; unknown symbols fail
         # loud here, before any output file is opened downstream.
         self.symbol = get_instrument_spec(self.symbol).symbol
-        if self.session_filter not in ("all", "ny", "london_ny"):
+        if self.session_filter not in ("all", "ny", "london_ny", "kz_xau"):
             raise ValueError(
-                f"Invalid session_filter: {self.session_filter!r}. Must be 'all', 'ny', or 'london_ny'."
+                f"Invalid session_filter: {self.session_filter!r}. "
+                "Must be 'all', 'ny', 'london_ny', or 'kz_xau'."
             )
-        if self.crt_model not in ("v1_mss", "v2_3candle"):
+        if self.crt_model not in ("v1_mss", "v2_3candle", "v3_htf"):
             raise ValueError(
-                f"Invalid crt_model: {self.crt_model!r}. Must be 'v1_mss' or 'v2_3candle'."
+                f"Invalid crt_model: {self.crt_model!r}. "
+                "Must be 'v1_mss', 'v2_3candle', or 'v3_htf'."
             )
-        if self.ablation_random_entry and self.crt_model != "v2_3candle":
+        if self.ablation_random_entry and not self.ablation_matched_entry \
+                and self.crt_model == "v3_htf":
             raise ValueError(
-                "Ablation random entry is only supported on v2 engine. Run with --crt-model v2_3candle"
+                "Unmatched random-entry ablation is not supported on v3_htf; "
+                "use the matched null (ablation_matched_entry=True)."
+            )
+        if self.ablation_random_entry and self.crt_model == "v1_mss":
+            raise ValueError(
+                "Ablation random entry is only supported on v2/v3 engines. "
+                "Run with --crt-model v2_3candle or v3_htf"
             )
         if self.ablation_matched_entry and not self.ablation_random_entry:
             raise ValueError(
                 "ablation_matched_entry requires ablation_random_entry=True; "
                 "the matched null is a mode of the random-entry ablation."
             )
-        if self.ablation_matched_entry and self.crt_model != "v2_3candle":
+        if self.ablation_matched_entry and self.crt_model == "v1_mss":
             raise ValueError(
-                "Matched random-entry ablation is only supported on v2 engine. "
-                "Run with --crt-model v2_3candle"
+                "Matched random-entry ablation is only supported on v2/v3 engines. "
+                "Run with --crt-model v2_3candle or v3_htf"
             )
-        if self.entry_mode not in ("market", "retrace_50", "c3_open", "wick_oez", "ltf_mss"):
+        if self.entry_mode not in ("market", "retrace_50", "c3_open", "wick_oez", "ltf_mss", "fvg_limit"):
             raise ValueError(
                 f"Invalid entry_mode: {self.entry_mode!r}."
             )
         if self.crt_model == "v2_3candle" and self.entry_mode not in ("c3_open", "wick_oez", "ltf_mss"):
             raise ValueError(
                 f"Invalid entry_mode {self.entry_mode!r} for crt_model='v2_3candle'. Must be 'c3_open', 'wick_oez', or 'ltf_mss'."
+            )
+        if self.crt_model == "v3_htf" and self.entry_mode != "fvg_limit":
+            raise ValueError(
+                f"Invalid entry_mode {self.entry_mode!r} for crt_model='v3_htf'. Must be 'fvg_limit'."
             )
         if self.crt_model == "v1_mss" and self.entry_mode not in ("market", "retrace_50"):
             raise ValueError(
@@ -141,6 +171,14 @@ class CRTConfig:
                 f"Invalid tp_mode: {self.tp_mode!r}. "
                 "Must be 'partial_50_be', 'static_tp1', or 'static_tp2'."
             )
+        if self.v3_fvg_entry not in ("edge", "ce"):
+            raise ValueError("v3_fvg_entry must be 'edge' or 'ce'")
+        if self.v3_sl_floor_bps < 0.0 or self.v3_tp1_floor_bps < 0.0:
+            raise ValueError("v3 bps floors must be >= 0.0")
+        if self.v3_sweep_min_bps < 0.0:
+            raise ValueError("v3_sweep_min_bps must be >= 0.0")
+        if self.v3_time_stop_hours <= 0.0:
+            raise ValueError("v3_time_stop_hours must be > 0")
         self._validate_applicable_options()
         if self.zero_friction:
             self.fee_bps_per_side = 0.0
@@ -163,7 +201,21 @@ class CRTConfig:
                 "Remove it or switch models instead of running with it ignored."
             )
 
-        if self.crt_model == "v2_3candle":
+        if self.crt_model == "v3_htf":
+            if self.fractal_bars != 3:
+                inapplicable("fractal_bars", self.fractal_bars, "v1_mss")
+            if self.min_body_ratio != 0.55:
+                inapplicable("min_body_ratio", self.min_body_ratio, "v1_mss")
+            if self.min_atr_mult != 1.0:
+                inapplicable("min_atr_mult", self.min_atr_mult, "v1_mss")
+            if self.atr_period != 14:
+                inapplicable("atr_period", self.atr_period, "v1_mss")
+            if self.htf_trend_filter:
+                inapplicable("htf_trend_filter", self.htf_trend_filter,
+                             "v2_3candle (v3 uses HTF bias gate G2)")
+            if self.htf_ema_period != 120:
+                inapplicable("htf_ema_period", self.htf_ema_period, "v2_3candle")
+        elif self.crt_model == "v2_3candle":
             # V1 MSS displacement / fractal options have no consumer in v2.
             if self.fractal_bars != 3:
                 inapplicable("fractal_bars", self.fractal_bars, "v1_mss")
@@ -220,6 +272,22 @@ class CRTConfig:
                 self.ablation_prob,
                 "v2_3candle with unmatched ablation_random_entry=True",
             )
+        if self.crt_model != "v3_htf":
+            for _name, _val, _default in (
+                ("v3_no_killzone", self.v3_no_killzone, False),
+                ("v3_no_bias", self.v3_no_bias, False),
+                ("v3_no_poe", self.v3_no_poe, False),
+                ("v3_no_fvg", self.v3_no_fvg, False),
+                ("v3_no_friction_floors", self.v3_no_friction_floors, False),
+                ("v3_raw_stop", self.v3_raw_stop, False),
+                ("v3_fvg_entry", self.v3_fvg_entry, "edge"),
+                ("v3_sl_floor_bps", self.v3_sl_floor_bps, 15.0),
+                ("v3_tp1_floor_bps", self.v3_tp1_floor_bps, 20.0),
+                ("v3_sweep_min_bps", self.v3_sweep_min_bps, 2.0),
+                ("v3_time_stop_hours", self.v3_time_stop_hours, 8.0),
+            ):
+                if _val != _default:
+                    inapplicable(_name, _val, "v3_htf")
         if self.zero_friction and (
             self.fee_bps_per_side != 2.0 or self.slippage_bps_per_side != 0.5
         ):
@@ -265,6 +333,12 @@ class ClosedTradeRecord:
     gross_r_multiple: float = 0.0
     mae_r: float = 0.0
     mfe_r: float = 0.0
+    # V3 bucketing fields (defaults keep V1/V2 records unchanged).
+    htf_depth: float = 0.0
+    bias_score: float = 0.0
+    pool_kind: str = ""
+    sweep_depth_bps: float = 0.0
+    fvg_tf: int = 0
 
 
 class CausalFractalTracker:
@@ -395,6 +469,11 @@ class _BaseStreamingCRTEngine:
         "funnel_limit_cancelled",
         "funnel_mss_armed",
         "funnel_mss_confirmed",
+        "_meta_htf_depth",
+        "_meta_bias_score",
+        "_meta_pool_kind",
+        "_meta_sweep_depth_bps",
+        "_meta_fvg_tf",
     )
 
     def __init__(
@@ -505,6 +584,11 @@ class _BaseStreamingCRTEngine:
         self.funnel_limit_cancelled: int = 0
         self.funnel_mss_armed: int = 0
         self.funnel_mss_confirmed: int = 0
+        self._meta_htf_depth: float = 0.0
+        self._meta_bias_score: float = 0.0
+        self._meta_pool_kind: str = ""
+        self._meta_sweep_depth_bps: float = 0.0
+        self._meta_fvg_tf: int = 0
 
     @property
     def equity(self) -> float:
@@ -903,6 +987,11 @@ class _BaseStreamingCRTEngine:
             gross_r_multiple=gross_trade_r,
             mae_r=mae_r,
             mfe_r=mfe_r,
+            htf_depth=self._meta_htf_depth,
+            bias_score=self._meta_bias_score,
+            pool_kind=self._meta_pool_kind,
+            sweep_depth_bps=self._meta_sweep_depth_bps,
+            fvg_tf=self._meta_fvg_tf,
         )
         if self.on_trade_close is not None:
             self.on_trade_close(rec)
@@ -931,12 +1020,46 @@ class _BaseStreamingCRTEngine:
             self._london_offset_min = int(lon_off.total_seconds()) // 60 if lon_off else 0
         utc_min = ts_sec // 60
         ny_min = (utc_min + self._ny_offset_min) % 1440
-        if 570 <= ny_min < 750:  # 09:30-12:30 New York
+        ny_end = 690 if sf == "kz_xau" else 750  # kz: 09:30-11:30 NY
+        if 570 <= ny_min < ny_end:
             return True
-        if sf == "london_ny":
+        if sf in ("london_ny", "kz_xau"):
             london_min = (utc_min + self._london_offset_min) % 1440
-            return 480 <= london_min < 660  # 08:00-11:00 London
+            london_end = 600 if sf == "kz_xau" else 660  # kz: 08:00-10:00
+            return 480 <= london_min < london_end
         return False
+
+    def _session_window(self, ts_sec: int) -> tuple[bool, int, int]:
+        """(in_session, minutes_to_end, minutes_to_next_start).
+
+        Windows per session_filter in exchange-local minutes; "all" is
+        always in session with a nominal 24h to end. Used by V3 for the
+        last-15-minutes entry ban and pending expiry at window end.
+        DST transitions inside a window make the minute arithmetic
+        approximate by at most the offset shift; documented, immaterial
+        for expiry purposes.
+        """
+        sf = self.cfg.session_filter
+        if sf == "all":
+            return True, 1440, 0
+        # Refresh offset cache via _in_session's hour-bucket logic.
+        self._in_session(ts_sec)
+        utc_min = ts_sec // 60
+        ny_min = (utc_min + self._ny_offset_min) % 1440
+        windows = [(ny_min, 570, 690 if sf == "kz_xau" else 750)]
+        if sf in ("london_ny", "kz_xau"):
+            london_min = (utc_min + self._london_offset_min) % 1440
+            windows.append((london_min, 480, 600 if sf == "kz_xau" else 660))
+        to_end = 0
+        to_start = 1440
+        for local_min, start, end in windows:
+            if start <= local_min < end:
+                to_end = max(to_end, end - local_min)
+            elif local_min < start:
+                to_start = min(to_start, start - local_min)
+            else:
+                to_start = min(to_start, start + 1440 - local_min)
+        return to_end > 0, to_end, (0 if to_end > 0 else to_start)
 
     def summary(self) -> SummaryDict:
         # Headline metrics are net of roundtrip friction. Gross variants are
@@ -1010,6 +1133,14 @@ class _BaseStreamingCRTEngine:
                 "Funnel_Limit_Cancelled": self.funnel_limit_cancelled,
                 "Funnel_MSS_Armed": self.funnel_mss_armed,
                 "Funnel_MSS_Confirmed": self.funnel_mss_confirmed,
+                "Rejected_V3_Session": 0,
+                "Rejected_V3_Bias": 0,
+                "Rejected_V3_HTF_Range": 0,
+                "Rejected_V3_POE": 0,
+                "Rejected_V3_Displacement": 0,
+                "Rejected_V3_No_FVG": 0,
+                "Rejected_V3_Friction_Floors": 0,
+                "Rejected_V3_SL_Too_Wide": 0,
             }
         )
 
@@ -2000,10 +2131,460 @@ class CRT3CandleEngine(_BaseStreamingCRTEngine):
             self._resolve_entry_bar(m1_bar, fill_at_open=False)
 
 
+class CRTHTFEngine(_BaseStreamingCRTEngine):
+    """V3.0 HTF model (spec sections 9+11): H1 CRT trigger inside
+    4H/Daily bias + external-pool POE, FVG limit entry, pool-anchored
+    stop/target, london_ny session primary.
+
+    Gate stack, each rejection counted: G1 session (entry/fill-time,
+    pending expires at window end, no fills in last 15 min), G2 HTF
+    bias/depth, G3 external-pool sweep + displacement, G3b FVG
+    interaction, G4 friction floors + SL-too-wide cap + RR vs pool
+    target. Every gate has a --v3-no-* ablation toggle; v3_raw_stop
+    swaps the anchored stop for the raw C2 extreme on identical
+    triggers. Matched ablation flips direction at the limit fill with
+    mirrored geometry (fill bar/price identical to baseline).
+
+    Simplifications vs spec (documented deviations):
+    - A setup evaluated outside a session window pends only if the
+      next window starts within 2h; expiry is that window's end.
+    - Displacement is judged on the C2 H1 candle itself (body >= 0.6
+      of range and >= 0.5 x ATR(M15)); no separate M15/MSS leg.
+    - Entry FVG must be unmitigated H1/H4, formed within 4h before
+      the trigger, between sweep extreme and C2 close.
+    - TP1 = H4 EQ when strictly between entry and TP2, else the
+      entry->TP2 midpoint. TP2 synthetic 2.5R when no external pool
+      within 3x stop distance (pool_kind suffixed "+SYNTH_TP2").
+    - Time stop is a flat v3_time_stop_hours from entry (default 8h),
+      checked at bar open, only before TP1 is taken.
+    """
+
+    __slots__ = (
+        "mtf",
+        "liquidity",
+        "bias_tracker",
+        "_prev_h1",
+        "_rng",
+        "rejected_v3_session_count",
+        "rejected_v3_bias_count",
+        "rejected_v3_htf_range_count",
+        "rejected_v3_poe_count",
+        "rejected_v3_displacement_count",
+        "rejected_v3_no_fvg_count",
+        "rejected_v3_friction_count",
+        "rejected_v3_sl_too_wide_count",
+        "_pend_expiry_ts",
+        "_pend_ts",
+        "_pend_target_pool",
+        "_pend_sweep_extreme",
+        "_pend_meta",
+    )
+
+    def __init__(
+        self,
+        cfg: CRTConfig,
+        on_trade_close: Optional[Callable[[ClosedTradeRecord], None]] = None,
+    ) -> None:
+        super().__init__(cfg, on_trade_close=on_trade_close)
+        self.mtf = MultiTimeframeAggregator()
+        self.liquidity = LiquidityMap()
+        self.bias_tracker = HTFBias()
+        self._prev_h1: Optional[Bar] = None
+        self._rng = (
+            random.Random(cfg.ablation_seed) if cfg.ablation_matched_entry else None
+        )
+        self.rejected_v3_session_count = 0
+        self.rejected_v3_bias_count = 0
+        self.rejected_v3_htf_range_count = 0
+        self.rejected_v3_poe_count = 0
+        self.rejected_v3_displacement_count = 0
+        self.rejected_v3_no_fvg_count = 0
+        self.rejected_v3_friction_count = 0
+        self.rejected_v3_sl_too_wide_count = 0
+        self._pend_expiry_ts = 0
+        self._pend_ts = 0
+        self._pend_target_pool = 0.0
+        self._pend_sweep_extreme = 0.0
+        self._pend_meta: tuple = (0.0, 0.0, "", 0.0, 0)
+
+    def _clear_pending(self) -> None:
+        super()._clear_pending()
+        self._pend_expiry_ts = 0
+        self._pend_target_pool = 0.0
+        self._pend_sweep_extreme = 0.0
+
+    def summary(self) -> SummaryDict:
+        res = super().summary()
+        res["Rejected_V3_Session"] = self.rejected_v3_session_count
+        res["Rejected_V3_Bias"] = self.rejected_v3_bias_count
+        res["Rejected_V3_HTF_Range"] = self.rejected_v3_htf_range_count
+        res["Rejected_V3_POE"] = self.rejected_v3_poe_count
+        res["Rejected_V3_Displacement"] = self.rejected_v3_displacement_count
+        res["Rejected_V3_No_FVG"] = self.rejected_v3_no_fvg_count
+        res["Rejected_V3_Friction_Floors"] = self.rejected_v3_friction_count
+        res["Rejected_V3_SL_Too_Wide"] = self.rejected_v3_sl_too_wide_count
+        return res
+
+    # -- session helpers ---------------------------------------------------
+
+    def _session_ok_for_pend(self, ts: int) -> tuple[bool, int]:
+        """(may pend, expiry_ts). G1: in window, or next window <=2h."""
+        if self.cfg.v3_no_killzone or self.cfg.session_filter == "all":
+            return True, ts + 12 * 3600
+        in_sess, to_end, to_start = self._session_window(ts)
+        if in_sess:
+            return True, ts + to_end * 60
+        if to_start <= 120:
+            # Expiry = end of the upcoming window (approx via re-check).
+            start_ts = ts + to_start * 60
+            _, win_len, _ = self._session_window(start_ts + 60)
+            return True, start_ts + (win_len + 1) * 60
+        return False, 0
+
+    def _session_ok_for_fill(self, ts: int) -> bool:
+        if self.cfg.v3_no_killzone or self.cfg.session_filter == "all":
+            return True
+        in_sess, to_end, _ = self._session_window(ts)
+        return in_sess and to_end > 15
+
+    # -- main step -----------------------------------------------------------
+
+    def step(
+        self,
+        m1_bar: Bar | AggregatorStepResult,
+        step_res: Optional[AggregatorStepResult | Bar] = None,
+    ) -> None:
+        if isinstance(m1_bar, AggregatorStepResult):
+            step_res, m1_bar = m1_bar, step_res
+        if step_res is None or m1_bar is None or step_res.bar_skipped:
+            return
+
+        tf = self.mtf.step(m1_bar)
+        self.liquidity.step_session(m1_bar)
+        if tf.closed_h4 is not None:
+            self.funnel_4h_closes += 1
+            self.bias_tracker.on_h4_close(tf.closed_h4, self.mtf)
+            self.liquidity.update_from_aggregator(self.mtf, m1_bar.ts_open)
+        if tf.closed_daily is not None:
+            self.liquidity.update_from_aggregator(self.mtf, m1_bar.ts_open)
+
+        if tf.large_gap:
+            self._prev_h1 = None
+            if self.state != "IN_TRADE":
+                self._clear_pending()
+        closed_h1 = None if tf.large_gap else tf.closed_h1
+
+        if self.state == "IN_TRADE":
+            # Time stop at bar open (before TP1 only): the AMD
+            # distribution that has not happened is a failed hypothesis.
+            if (
+                not self._tp1_taken
+                and m1_bar.ts_open - self._entry_ts
+                >= self.cfg.v3_time_stop_hours * 3600
+            ):
+                self._close_portion(
+                    m1_bar.open, self._remaining_qty, "TIME", m1_bar.ts_open
+                )
+            else:
+                self._resolve_m1(m1_bar)
+        elif self.state == "WAITING_LIMIT":
+            self._check_waiting_limit(m1_bar)
+
+        if closed_h1 is not None:
+            c1, c2 = self._prev_h1, closed_h1
+            self._prev_h1 = closed_h1
+            if (
+                c1 is not None
+                and self.state == "IDLE"
+                and closed_h1.ts_open - c1.ts_open == 3600
+            ):
+                self._evaluate_trigger(c1, c2, m1_bar.ts_open)
+
+    update = step
+    on_bar = step
+
+    # -- trigger evaluation --------------------------------------------------
+
+    def _evaluate_trigger(self, c1: Bar, c2: Bar, ts: int) -> None:
+        cfg = self.cfg
+        if c1.open <= 0.0 or c1.high <= c1.low or c2.open <= 0.0 or c2.high <= c2.low:
+            return
+        self.funnel_pairs_evaluated += 1
+        swept_high = c2.high > c1.high
+        swept_low = c2.low < c1.low
+        if not ((swept_high ^ swept_low) and c1.low < c2.close < c1.high):
+            return
+        self.funnel_sweep_geometry_pass += 1
+        c1_range_bps = (c1.high - c1.low) / c1.open * 10000.0
+        if c1_range_bps < cfg.min_c1_range_bps:
+            return
+        self.funnel_c1_range_pass += 1
+
+        direction = 1 if swept_low else -1  # long after low sweep
+        side = "LONG" if direction > 0 else "SHORT"
+        extreme = c2.low if direction > 0 else c2.high
+        ref = c2.close
+
+        # G2: HTF bias / premium-discount depth.
+        snap = self.bias_tracker.compute(self.mtf, ref)
+        if not cfg.v3_no_bias:
+            if not snap.valid:
+                self.rejected_v3_htf_range_count += 1
+                return
+            if direction > 0 and not (snap.depth <= 0.5 and snap.bias >= 0.0):
+                self.rejected_v3_bias_count += 1
+                return
+            if direction < 0 and not (snap.depth >= 0.5 and snap.bias <= 0.0):
+                self.rejected_v3_bias_count += 1
+                return
+        self.funnel_htf_pass += 1
+
+        # G3: external-pool sweep + location + displacement.
+        atr_h1 = self.mtf.h1.atr
+        atr_m15 = self.mtf.m15.atr
+        pool = None
+        pool_kind = "NONE"
+        sweep_depth_bps = 0.0
+        if not cfg.v3_no_poe:
+            min_depth = max(
+                cfg.v3_sweep_min_bps,
+                0.1 * atr_h1 / ref * 10000.0 if atr_h1 > 0.0 else 0.0,
+            )
+            found = self.liquidity.swept_pool_for(
+                direction, extreme, ref, min_depth
+            )
+            if found is None:
+                self.rejected_v3_poe_count += 1
+                return
+            pool, sweep_depth_bps = found
+            pool_kind = pool.name
+            if snap.valid:
+                pool_depth = (pool.price - snap.range_low) / (
+                    snap.range_high - snap.range_low
+                )
+                if (direction > 0 and pool_depth > 0.5) or (
+                    direction < 0 and pool_depth < 0.5
+                ):
+                    self.rejected_v3_poe_count += 1
+                    return
+            body = abs(c2.close - c2.open)
+            rng = c2.high - c2.low
+            if body < 0.6 * rng or (atr_m15 > 0.0 and body < 0.5 * atr_m15):
+                self.rejected_v3_displacement_count += 1
+                return
+
+        # Stop: pool-anchored + buffer, or raw C2 extreme (ablation).
+        buffer = max(0.0003 * ref, 0.15 * atr_m15)
+        if cfg.v3_raw_stop:
+            sl = extreme
+        elif pool is not None:
+            anchor = min(extreme, pool.price) if direction > 0 else max(
+                extreme, pool.price
+            )
+            sl = anchor - buffer if direction > 0 else anchor + buffer
+        else:
+            sl = extreme - buffer if direction > 0 else extreme + buffer
+        sl += cfg.sl_buffer_pts * (-direction)
+
+        # G3b: FVG limit entry.
+        fvg_tf = 0
+        if cfg.v3_no_fvg:
+            # Ablation entry: retrace to the swept C1 edge.
+            entry = c1.low if direction > 0 else c1.high
+            if (direction > 0 and not (sl < entry < ref)) or (
+                direction < 0 and not (sl > entry > ref)
+            ):
+                entry = ref
+        else:
+            entry = 0.0
+            best_ts = -1
+            for state in (self.mtf.h1, self.mtf.h4):
+                for fvg in state.fvgs:
+                    if fvg.direction != direction or fvg.mitigated or fvg.invalidated:
+                        continue
+                    if fvg.ts_formed < c2.ts_open - 4 * 3600:
+                        continue
+                    if direction > 0:
+                        if not (extreme < fvg.bottom and fvg.top < ref):
+                            continue
+                        cand = fvg.top if cfg.v3_fvg_entry == "edge" else fvg.ce
+                    else:
+                        if not (extreme > fvg.top and fvg.bottom > ref):
+                            continue
+                        cand = fvg.bottom if cfg.v3_fvg_entry == "edge" else fvg.ce
+                    if fvg.ts_formed > best_ts:
+                        best_ts = fvg.ts_formed
+                        entry = cand
+                        fvg_tf = fvg.tf
+            if entry <= 0.0:
+                self.rejected_v3_no_fvg_count += 1
+                return
+
+        sl_dist = abs(entry - sl)
+        if sl_dist <= 1e-12:
+            return
+        if not self._check_sl_bounds(sl_dist):
+            return
+        self.funnel_sl_bounds_pass += 1
+
+        # Targets: TP2 opposing external pool, TP1 internal EQ/midpoint.
+        target_pool = self.liquidity.nearest_external(direction, entry)
+        tp2 = 0.0
+        target_price = 0.0
+        if target_pool is not None and abs(target_pool.price - entry) <= 3.0 * sl_dist:
+            tp2 = target_pool.price
+            target_price = target_pool.price
+        else:
+            tp2 = entry + direction * 2.5 * sl_dist
+            pool_kind += "+SYNTH_TP2"
+        eq = snap.eq if snap.valid else 0.0
+        if (direction > 0 and entry < eq < tp2) or (
+            direction < 0 and entry > eq > tp2
+        ):
+            tp1 = eq
+        else:
+            tp1 = entry + (tp2 - entry) * 0.5
+        if not (
+            (sl < entry < tp1 < tp2) if direction > 0 else (sl > entry > tp1 > tp2)
+        ):
+            self.rejected_rr_count += 1
+            return
+
+        # G4: friction floors + wide-stop cap + RR vs pool target.
+        sl_bps = sl_dist / entry * 10000.0
+        tp1_bps = abs(tp1 - entry) / entry * 10000.0
+        atr_bps = atr_h1 / entry * 10000.0 if atr_h1 > 0.0 else 0.0
+        if sl_bps > max(90.0, 2.0 * atr_bps):
+            self.rejected_v3_sl_too_wide_count += 1
+            return
+        if not cfg.v3_no_friction_floors and (
+            sl_bps < cfg.v3_sl_floor_bps or tp1_bps < cfg.v3_tp1_floor_bps
+        ):
+            self.rejected_v3_friction_count += 1
+            return
+        if not self._check_bps_gates(entry, sl_dist, abs(tp1 - entry)):
+            return
+        self.funnel_bps_gates_pass += 1
+        rr_tp2 = abs(tp2 - entry) / sl_dist
+        if rr_tp2 < cfg.min_rr:
+            self.rejected_rr_count += 1
+            return
+        self.funnel_rr_pass += 1
+
+        # G1: session pend gate.
+        may_pend, expiry = self._session_ok_for_pend(ts)
+        if not may_pend:
+            self.rejected_v3_session_count += 1
+            return
+        self.funnel_session_pass += 1
+
+        self.limit_price = entry
+        self._pending_side = side
+        self._pending_sl = sl
+        self._pending_tp1 = tp1
+        self._pending_tp2 = tp2
+        self._planned_rr = rr_tp2
+        self._pend_expiry_ts = expiry
+        self._pend_ts = ts
+        self._pend_target_pool = target_price
+        self._pend_sweep_extreme = extreme
+        self._pend_meta = (snap.depth, snap.bias, pool_kind, sweep_depth_bps, fvg_tf)
+        self.state = "WAITING_LIMIT"
+        self.funnel_limit_pended += 1
+
+    # -- pending limit lifecycle ----------------------------------------------
+
+    def _matched_flip(
+        self, side: str, entry_ref: float, sl: float, tp1: float, tp2: float
+    ) -> tuple[str, float, float, float]:
+        if self._rng is None or self._rng.random() >= 0.5:
+            return side, sl, tp1, tp2
+        sl_dist = abs(entry_ref - sl)
+        tp1_dist = abs(tp1 - entry_ref)
+        tp2_dist = abs(tp2 - entry_ref)
+        if side == "LONG":
+            return "SHORT", entry_ref + sl_dist, entry_ref - tp1_dist, entry_ref - tp2_dist
+        return "LONG", entry_ref - sl_dist, entry_ref + tp1_dist, entry_ref + tp2_dist
+
+    def _check_waiting_limit(self, m1_bar: Bar) -> None:
+        side = self._pending_side
+        if side is None:
+            self._clear_pending()
+            return
+        if m1_bar.ts_open <= self._pend_ts:
+            return  # fill checks start the bar after evaluation
+        long = side == "LONG"
+        # Cancellation: expiry, target pool swept pre-fill, sweep
+        # extreme breached (manipulation failed) -- all before fill.
+        if m1_bar.ts_open > self._pend_expiry_ts:
+            self._clear_pending()
+            return
+        if self._pend_target_pool > 0.0 and (
+            (long and m1_bar.high >= self._pend_target_pool)
+            or (not long and m1_bar.low <= self._pend_target_pool)
+        ):
+            self._clear_pending()
+            return
+        if (long and m1_bar.low <= self._pend_sweep_extreme) or (
+            not long and m1_bar.high >= self._pend_sweep_extreme
+        ):
+            # Limit sits between extreme and price, so a breach bar
+            # touched the limit first intrabar: fill-then-invalidate
+            # is handled by the fill path below when limit touched.
+            limit_touched = (
+                m1_bar.low <= self.limit_price
+                if long
+                else m1_bar.high >= self.limit_price
+            )
+            if not limit_touched:
+                self._clear_pending()
+                return
+        limit_touched = (
+            m1_bar.low <= self.limit_price
+            if long
+            else m1_bar.high >= self.limit_price
+        )
+        if not limit_touched:
+            return
+        if not self._session_ok_for_fill(m1_bar.ts_open):
+            return  # touched outside killzone: no fill, keep waiting
+        sl_dist = abs(self.limit_price - self._pending_sl)
+        if sl_dist <= 1e-12:
+            self._clear_pending()
+            return
+        if not self._check_bps_gates(
+            self.limit_price, sl_dist, abs(self._pending_tp1 - self.limit_price)
+        ):
+            self._clear_pending()
+            return
+        depth, bias, pool_kind, sweep_depth, fvg_tf = self._pend_meta
+        side2, sl, tp1, tp2 = self._matched_flip(
+            side, self.limit_price, self._pending_sl,
+            self._pending_tp1, self._pending_tp2,
+        )
+        if self._open_trade(
+            side2, self.limit_price, sl, tp1, tp2, sl_dist,
+            self._planned_rr, m1_bar.ts_open,
+        ):
+            self.funnel_limit_filled += 1
+            self._meta_htf_depth = depth
+            self._meta_bias_score = bias
+            self._meta_pool_kind = pool_kind
+            self._meta_sweep_depth_bps = sweep_depth
+            self._meta_fvg_tf = fvg_tf
+            self._pend_expiry_ts = 0
+            self._pend_target_pool = 0.0
+            self._pend_sweep_extreme = 0.0
+            self._resolve_entry_bar(m1_bar, fill_at_open=False)
+
+
+
 def create_crt_engine(
     cfg: CRTConfig,
     on_trade_close: Optional[Callable[[ClosedTradeRecord], None]] = None,
 ) -> _BaseStreamingCRTEngine:
     if cfg.crt_model == "v2_3candle":
         return CRT3CandleEngine(cfg, on_trade_close=on_trade_close)
+    if cfg.crt_model == "v3_htf":
+        return CRTHTFEngine(cfg, on_trade_close=on_trade_close)
     return StreamingCRTState(cfg, on_trade_close=on_trade_close)
