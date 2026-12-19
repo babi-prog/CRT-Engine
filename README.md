@@ -1,216 +1,155 @@
 # CRT Engine
 
-A high-performance, **streaming backtester** for Candle Range Theory (CRT) trading models, written in Python.
-It reads M1 OHLCV data directly from Parquet, aggregates it into 5-minute and 4-hour bars in a single
-causal pass, and simulates trades with realistic fees, slippage, partial take-profits and a strict
-memory budget.
+A streaming, memory-bounded backtester and strategy-validation lab for
+Candle Range Theory (CRT) models, written in Python.
+
+It streams M1 OHLCV data from Parquet in a single causal pass — no full
+dataset in memory, no lookahead — aggregates it into higher timeframes,
+simulates trades with realistic friction and execution rules, and then
+subjects the result to the tests most backtests skip: matched random-entry
+nulls, train/out-of-sample splits, and per-run reproducibility manifests.
 
 > Repository: [github.com/babi-prog/CRT-Engine](https://github.com/babi-prog/CRT-Engine.git)
 
----
+## The headline result
 
-## Features
+This engine was built rigorous enough to disprove its own strategy.
 
-- **Streaming architecture** — Parquet batches are consumed with PyArrow; no full dataset is loaded into memory.
-- **Causal bar aggregation** — M1 → 5m → 4H, with 4H sessions anchored to New York time.
-- **Two strategy models**
-  - `v1_mss` — 4H sweep followed by a 5m Market Structure Shift (MSS) displacement.
-  - `v2_3candle` — pure three-candle CRT state machine (`C1` range → `C2` sweep/close-inside → `C3` entry).
-- **Multiple entry modes** — market, 50% retrace, C3 open, 50% OEZ limit, and lower-timeframe MSS.
-- **Risk & execution realism** — configurable R:R filter, ATR/body displacement filter, fees, slippage,
-  partial 50% take-profit with breakeven stop, or static TP1/TP2.
-- **Session killzones** — all sessions, New York only, or London + New York.
-- **Memory telemetry** — live/peak RSS reporting with a strict configurable budget.
-- **CSV reporting** — trade-by-trade log plus a one-row performance summary.
-- **Test suite** — 39 pytest tests covering aggregation, both models, execution edge cases and the CLI.
+Raw V2 three-candle CRT on ~5.8 years of XAUUSD M1 data (2.56M bars):
 
----
+| Segment | Trades | Net PnL | Net PF | Expectancy |
+| --- | ---: | ---: | ---: | ---: |
+| Train (70%) | 22 | -$716 | 0.66 | -0.33R |
+| Out-of-sample (30%) | 24 | -$888 | 0.62 | -0.37R |
+
+- 20-seed matched random-entry null: **p = 0.5238** — indistinguishable
+  from randomized direction on identical triggers.
+- Breakeven roundtrip fee: **-0.85 bps**, against a 15 bps viability floor.
+- Verdict: **zero standalone alpha.** Friction, not tuning, is the binding
+  constraint: breakeven bps ≈ gross expectancy × average stop bps, so
+  micro-stop geometries can never clear realistic costs.
+
+A V3 model (HTF bias + liquidity pools + FVG-limit entry) was then
+pre-registered and run exactly once — baseline, 60/40 split, and
+100-seed matched null, kill criteria fixed before results were seen.
+It took **zero trades** in 5.84 years: 8,746 HTF-bias, 845 POE, and
+421 range rejections starved the gate conjunction to an empty
+intersection. Verdict, sealed with zero gate tuning afterward:
+**underpowered / unproven** — no evidence of edge, and no loosening
+the gates after the fact to manufacture some.
+
+Four structural hypotheses were then pre-registered and tested the
+same way, each judged in net bps against a 15 bps friction floor,
+out-of-sample data never opened for any of them:
+
+| Hypothesis | Result |
+| --- | --- |
+| H0: Asian compression → London expansion | Killed — effect inverted (compression predicts a quiet London, Spearman +0.29); sign not flipped post-hoc |
+| H1: London breakout of Asian range + displacement | Killed on Train — gross −2.2 bps at +120m, net −17.2 bps, p = 0.886 |
+| H2: Fade ≥35 bps displacement impulses with rejection wick | Killed — gross reversion positive but n = 9 in Train; rarity and friction |
+| H4: London direction → NY morning continuation | Killed — r = 0.0196, gross +3.0 bps vs 15 bps friction, n = 281 |
+
+No alpha is claimed anywhere in this repository. What is claimed is
+the machinery that produced those verdicts honestly.
+
+## Engineering constraints
+
+- **Streaming only.** Parquet batches via PyArrow; scalar and
+  ring-buffer state; `@dataclass(slots=True)` throughout. No `.collect()`
+  on large frames.
+- **Memory budget:** peak RSS strictly under 120 MB (verified < 95 MB on
+  2.56M bars, 8 GB machine).
+- **Throughput:** 110k–185k M1 bars/second end to end.
+- **Fail loud.** Inapplicable config combinations, unknown symbols, and
+  invalid bars raise or are counted — never silently ignored.
+- **Net-first metrics.** Headline win rate, profit factor, expectancy and
+  R are net of roundtrip friction; gross variants are labelled as such.
+
+## Models
+
+- `v1_mss` — 4H sweep followed by a 5m Market Structure Shift displacement.
+- `v2_3candle` — pure three-candle CRT state machine
+  (C1 range → C2 sweep/close-inside → C3 entry).
+- `v3_htf` — H1 CRT trigger gated by 4H/Daily bias, external liquidity-pool
+  sweeps in premium/discount, London/NY killzones, and FVG-limit entry
+  with fill-rate accounting.
+
+## Validation machinery
+
+- **Matched ablation:** identical triggers and geometry, randomized
+  direction — plus multi-seed null distributions with empirical p-values.
+- **Train/OOS splits** by timespan with warmup and entry suppression at
+  the boundary.
+- **Funnel audit:** stage-by-stage counters (geometry → session → bps
+  gates → RR → fills) and a trigger-census script, so sample starvation
+  is measured per gate instead of guessed.
+- **Execution realism:** gap-through stop fills at bar open, entry-bar
+  fill rules per entry mode, instrument contract specs (multiplier, tick,
+  lot step) for XAUUSD/NQ/MNQ, DST-aware sessions, invalid/duplicate bar
+  accounting, intra-trade MAE/MFE and mark-to-market drawdown.
+- **Pre-registered event studies:** hypothesis definitions frozen before
+  Train is opened, OOS behind an explicit flag, sign-flip and block-
+  bootstrap nulls, independence checked against prior trigger sets
+  (Jaccard *and* containment), futility bounds that kill a hypothesis
+  on Train so OOS is never burned on a dead idea.
+- **Reproducibility:** every run writes a manifest (config hash, git SHA,
+  streamed data SHA-256) and never overwrites prior outputs.
+
+## Quick start
+
+```bash
+pip install -r requirements.txt
+
+# V3 sealed verdict run (baseline arm; reproduces the zero-trade result)
+python backtest.py --data XAUUSD_M1.parquet --symbol XAUUSD \
+  --crt-model v3_htf --entry-mode fvg_limit \
+  --session-filter london_ny --min-rr 1.5 --max-leverage 10.0
+
+# Trigger census before believing any filter stack
+python scripts/funnel_audit.py --data XAUUSD_M1.parquet --symbol XAUUSD
+
+python -m pytest -q
+```
+
+Input: M1 Parquet with `timestamp`, `open`, `high`, `low`, `close`
+(case-insensitive; `volume` optional). Timestamps may be a Parquet
+timestamp type or integer epoch in s/ms/µs/ns, auto-detected.
 
 ## Project structure
 
 ```
 crt-engine/
-├── backtest.py            # CLI entry point and Parquet streaming driver
+├── backtest.py            # CLI runner: splits, ablation seeds, manifests
 ├── core/
-│   ├── aggregator.py      # M1 → 5m / 4H streaming aggregation, NY session anchors
-│   ├── engine.py          # CRT models, trade lifecycle and performance accounting
-│   └── telemetry.py       # Cross-platform RSS / peak-memory helpers
-├── tests/
-│   ├── test_aggregator.py
-│   ├── test_crt.py
-│   ├── test_engine_logic.py
-│   └── test_v2_crt.py
-├── output/                # Generated trades/summary CSVs (git-ignored)
-├── requirements.txt
-└── pytest.ini
+│   ├── aggregator.py      # M1 → M5/H1/4H streaming aggregation, DST sessions
+│   ├── timeframes.py      # Multi-timeframe scalar state machines
+│   ├── bias.py            # HTF bias / premium-discount state
+│   ├── liquidity.py       # Liquidity pools and FVG registry
+│   ├── instruments.py     # Contract specs, lot flooring, tick quantization
+│   ├── engine.py          # v1/v2/v3 models, accounting, funnel counters
+│   └── telemetry.py       # Peak-RSS measurement
+├── scripts/
+│   ├── funnel_audit.py    # H1/4H trigger census grid
+│   ├── h0_compression_study.py  # H0 volatility-compression event study
+│   └── research/          # H1/H2/H4/H5 pre-registered event studies (Train-gated)
+└── tests/                 # 259 tests
 ```
 
----
+## What this project demonstrates
 
-## Requirements
-
-- Python 3.10+
-- Dependencies in [`requirements.txt`](requirements.txt):
-
-```bash
-pip install -r requirements.txt
-```
-
-`psutil` is optional; when it is unavailable the engine falls back to native OS memory APIs.
-
----
-
-## Input data
-
-The backtester expects an **M1 Parquet** file with OHLC columns. Column names are matched
-case-insensitively:
-
-| Required | Optional |
-| --- | --- |
-| `timestamp` / `datetime` / `time`, `open`, `high`, `low`, `close` | `volume` |
-
-Timestamps may be a Parquet timestamp type or an integer in seconds, milliseconds,
-microseconds or nanoseconds — the correct unit is detected automatically.
-
-Example layout:
-
-```
-output/NAS100_M1.parquet
-```
-
----
-
-## Usage
-
-Run a backtest from the repository root:
-
-```bash
-python backtest.py --data ./output/NAS100_M1.parquet --symbol NAS100
-```
-
-### V1 — MSS model
-
-```bash
-python backtest.py \
-  --data ./output/NAS100_M1.parquet \
-  --symbol NAS100 \
-  --crt-model v1_mss \
-  --entry-mode retrace_50 \
-  --min-rr 3.0 \
-  --tp-mode partial_50_be \
-  --session-filter ny
-```
-
-### V2 — three-candle model
-
-```bash
-python backtest.py \
-  --data ./output/NAS100_M1.parquet \
-  --symbol NAS100 \
-  --crt-model v2_3candle \
-  --entry-mode wick_oez \
-  --min-rr 2.0 \
-  --sl-buffer 2.0 \
-  --zero-friction
-```
-
-### CLI reference
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `--data` | *(required)* | Path to the M1 Parquet file. |
-| `--symbol` | `NAS100` | Symbol label written to the reports. |
-| `--batch-size` | `32768` | Rows per Parquet batch. |
-| `--fractal-bars` | `3` | Fractal window (`3` or `5`) for the v1 swing tracker. |
-| `--min-rr` | `3.0` | Minimum reward-to-risk required to take a trade. |
-| `--tp-mode` | `partial_50_be` | `partial_50_be`, `static_tp1` or `static_tp2`. |
-| `--min-body-ratio` | `0.55` | Minimum body/range ratio for v1 MSS displacement. |
-| `--min-atr-mult` | `1.0` | Minimum displacement size in ATRs for v1 MSS. |
-| `--ny-anchor-offset` | `0` | Hour offset applied to the New York 4H anchor. |
-| `--session-filter` | `all` | `all`, `ny` (13:30–16:30 UTC) or `london_ny` (07:00–10:00 + 13:30–16:30 UTC). |
-| `--crt-model` | `v1_mss` | `v1_mss` or `v2_3candle`. |
-| `--entry-mode` | `market` | `market` / `retrace_50` (v1); `c3_open` / `wick_oez` / `ltf_mss` (v2). |
-| `--ltf-swing-lookback` | `5` | M1 swing lookback for the `ltf_mss` entry mode. |
-| `--sl-buffer` | `0.0` | Extra stop distance beyond the sweep extreme / swing. |
-| `--min-c1-range-bps` | `0.0` | Minimum C1 range in basis points (v2). |
-| `--htf-trend-filter` | off | Require C2 close to align with the HTF EMA trend (v2). |
-| `--htf-ema-period` | `120` | EMA period used by the HTF trend filter (v2). |
-| `--risk-usd` | `100.0` | Risk per trade in USD. |
-| `--initial-equity` | `10000.0` | Starting account equity. |
-| `--fee-bps` | `2.0` | Fee in basis points per side. |
-| `--slippage-bps` | `0.5` | Slippage in basis points per side. |
-| `--zero-friction` | off | Disable fees and slippage. |
-| `--max-rss-mb` | `120.0` | Strict peak-RSS memory budget in MB. |
-| `--trades-out` | `./output/crt_trades.csv` | Trade log output path. |
-| `--summary-out` | `./output/crt_summary.csv` | Summary output path. |
-
----
-
-## Strategy overview
-
-### `v1_mss`
-
-1. A 5m candle **sweeps** the previous 4H high or low.
-2. A later 5m candle **displaces** through the most recent fractal swing with
-   sufficient body ratio and ATR multiple — the Market Structure Shift.
-3. Entry is taken at the next 5m open (`market`) or on a 50% retrace of the
-   displacement leg (`retrace_50`).
-4. Stop sits beyond the sweep extreme; targets are the 4H equilibrium and the
-   opposite 4H range boundary.
-
-### `v2_3candle`
-
-1. **C1** defines the reference 4H range.
-2. **C2** must sweep exactly one side of C1 and close back *inside* the C1 range.
-3. **C3** provides entry:
-   - `c3_open` — enter at the first M1 open of C3.
-   - `wick_oez` — place a limit at the 50% optimal entry zone of the C2 sweep.
-   - `ltf_mss` — wait for a lower-timeframe MSS before entering.
-4. Stop sits beyond the C2 sweep extreme (+ optional buffer); targets are the C1
-   equilibrium and the opposite C1 boundary.
-
-Both models use a pessimistic intrabar model: if a bar could hit the stop and the
-target, the stop is assumed to fill first.
-
----
-
-## Output
-
-### Trade log (`crt_trades.csv`)
-
-`Trade_ID`, `Symbol`, `Side`, `Entry_TS`, `Exit_TS`, `Entry_Price`, `Exit_Price`,
-`SL_Price`, `TP1_Price`, `TP2_Price`, `Planned_RR`, `TP1_Hit`, `Exit_Reason`,
-`Gross_PnL`, `Net_PnL`, `R_Multiple`
-
-### Summary (`crt_summary.csv`)
-
-`Symbol`, `Bars_Processed`, `Trades`, `Rejected_RR`, `Rejected_C1_Range`,
-`Rejected_HTF_Trend`, `Win_Rate%`, `Gross_PnL`, `Net_PnL`, `Profit_Factor`,
-`Expectancy_R`, `Max_DD%`, `Max_Breakeven_Fee_bps`, `Peak_RSS_MB`, `Elapsed_Sec`
-
----
-
-## Testing
-
-```bash
-python -m pytest -q
-```
-
-The suite covers bar aggregation and NY anchoring, fractal causality, the full v1
-trade lifecycle, R:R rejection, pessimistic SL/TP conflicts, partial/breakeven
-exits, v2 C1/C2/C3 validation, OEZ math, LTF MSS entries, config validation and
-the CLI wiring.
-
----
+- Low-latency streaming systems design under a hard memory budget.
+- Statistical validation discipline: pre-registration, matched nulls,
+  multiple-testing awareness, out-of-sample verdicts, kill criteria.
+- The willingness to publish a negative result with the evidence attached.
 
 ## Notes
 
-- Generated reports and raw Parquet data are git-ignored to keep the repository small.
-- `Peak_RSS_MB` is measured from the operating system, not Python's allocator.
-- Backtest results are sensitive to data quality, spread assumptions and the
-  chosen session filter. Review configs before drawing conclusions.
+- Generated reports and raw Parquet data are git-ignored.
+- Backtest results are sensitive to data quality and friction assumptions;
+  every run's manifest records exactly what produced its numbers.
+- This is research software, not financial advice. No live execution is
+  performed or recommended on the basis of these results.
 
 ## License
 
-No license has been specified for this repository yet. Add one before distributing
-or reusing the code.
+No license has been specified for this repository yet.
