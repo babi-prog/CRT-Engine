@@ -92,11 +92,16 @@ BOUNDARY_TS = int(datetime.datetime(
 DEFAULT_CALENDAR = "output/macro_catalysts_2021_2026.parquet"
 
 _EVENT_COLS = ("event", "event_type", "type", "name", "indicator", "title")
-_TS_COLS = ("release_ts", "release_time", "release_timestamp",
-            "timestamp", "datetime", "release_date", "date", "time")
+_TS_COLS = ("timestamp_utc", "ts_utc", "release_ts", "release_time",
+            "release_timestamp", "timestamp", "datetime",
+            "release_date", "date", "time")
 _ACTUAL_COLS = ("actual", "actual_value", "value")
 _FORECAST_COLS = ("forecast", "forecast_value", "consensus",
                   "expected", "estimate")
+# Optional validation columns: never used to set direction (freeze:
+# direction = -sign(actual - forecast)); only cross-checked.
+_GOLD_SIGN_COLS = ("gold_sign_expected", "gold_sign", "expected_sign")
+_SURPRISE_COLS = ("surprise", "surprise_value")
 
 
 # ---------------------------------------------------------------------------
@@ -198,12 +203,35 @@ def _parse_ts(raw: object) -> Optional[int]:
     return int(dt.timestamp())
 
 
+def _parse_gold_sign(raw: object) -> Optional[int]:
+    """Parse a provided expected gold direction: +1 long / -1 short.
+
+    Accepts 1/-1 numerics and long/short-style strings. Returns None
+    when unparseable. Validation only; never sets trade direction.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+        if not math.isfinite(value) or value == 0:
+            return None
+        return 1 if value > 0 else -1
+    text = str(raw).strip().lower()
+    if text in ("1", "+1", "long", "buy", "bullish", "up", "+"):
+        return 1
+    if text in ("-1", "short", "sell", "bearish", "down", "-"):
+        return -1
+    return None
+
+
 def _map_columns(names: list[str]) -> dict[str, str]:
     lower = {name.lower(): name for name in names}
     mapping: dict[str, str] = {}
     for field_name, candidates in (
             ("event", _EVENT_COLS), ("release_ts", _TS_COLS),
-            ("actual", _ACTUAL_COLS), ("forecast", _FORECAST_COLS)):
+            ("actual", _ACTUAL_COLS), ("forecast", _FORECAST_COLS),
+            ("gold_sign_expected", _GOLD_SIGN_COLS),
+            ("surprise_provided", _SURPRISE_COLS)):
         for cand in candidates:
             if cand in lower:
                 mapping[field_name] = lower[cand]
@@ -230,6 +258,17 @@ def load_calendar(path: str) -> tuple[list[CatalystEvent], dict]:
     exclusions = {"wrong_event": 0, "missing_timestamp": 0,
                   "missing_actual": 0, "missing_forecast": 0,
                   "zero_surprise": 0}
+    # Cross-checks against optional provided columns. Direction is
+    # always -sign(actual - forecast) per freeze; a provided
+    # gold_sign_expected is validated, never applied (no re-inversion).
+    validation = {
+        "gold_sign_expected_present": "gold_sign_expected" in mapping,
+        "gold_sign_agree": 0, "gold_sign_mismatch": 0,
+        "gold_sign_unparseable": 0,
+        "surprise_column_present": "surprise_provided" in mapping,
+        "surprise_sign_checked": 0, "surprise_sign_disagree": 0,
+        "surprise_unparseable": 0,
+    }
     for i in range(table.num_rows):
         event_type = normalize_event_type(cols["event"][i])
         if event_type is None:
@@ -251,10 +290,27 @@ def load_calendar(path: str) -> tuple[list[CatalystEvent], dict]:
         if surprise == 0.0:
             exclusions["zero_surprise"] += 1
             continue
+        direction = direction_of_surprise(surprise)
+        if "gold_sign_expected" in cols:
+            provided_sign = _parse_gold_sign(cols["gold_sign_expected"][i])
+            if provided_sign is None:
+                validation["gold_sign_unparseable"] += 1
+            elif provided_sign == direction:
+                validation["gold_sign_agree"] += 1
+            else:
+                validation["gold_sign_mismatch"] += 1
+        if "surprise_provided" in cols:
+            provided_surprise = _parse_float(cols["surprise_provided"][i])
+            if provided_surprise is None:
+                validation["surprise_unparseable"] += 1
+            else:
+                validation["surprise_sign_checked"] += 1
+                if direction_of_surprise(provided_surprise) != direction:
+                    validation["surprise_sign_disagree"] += 1
         events.append(CatalystEvent(
             event_type=event_type, release_ts=release_ts,
             actual=actual, forecast=forecast, surprise=surprise,
-            direction=direction_of_surprise(surprise)))
+            direction=direction))
     events.sort(key=lambda e: e.release_ts)
     info = {
         "calendar_path": path,
@@ -263,6 +319,7 @@ def load_calendar(path: str) -> tuple[list[CatalystEvent], dict]:
         "calendar_columns": table.column_names,
         "naive_timestamps_assumed": "UTC",
         "exclusions": exclusions,
+        "validation": validation,
         "n_events_kept": len(events),
     }
     return events, info
@@ -720,6 +777,28 @@ def main() -> int:
     print(f"boundary (60/40): {result['boundary_utc']}")
     print(f"calendar rows {result['calendar']['calendar_rows']}, kept "
           f"{result['calendar']['n_events_kept']}, exclusions {excl}")
+    val = result["calendar"].get("validation") or {}
+    if val.get("gold_sign_expected_present"):
+        print(f"gold_sign_expected validation: agree "
+              f"{val['gold_sign_agree']}, mismatch "
+              f"{val['gold_sign_mismatch']}, unparseable "
+              f"{val['gold_sign_unparseable']} (direction remains "
+              f"-sign(surprise); provided sign not applied)")
+        if val["gold_sign_mismatch"] > 0:
+            print("WARNING: gold_sign_expected disagrees with "
+                  "-sign(actual-forecast) on "
+                  f"{val['gold_sign_mismatch']} kept event(s); "
+                  "direction was NOT changed. Check calendar "
+                  "construction before trusting results.")
+    if val.get("surprise_column_present"):
+        print(f"provided surprise column check: sign checked "
+              f"{val['surprise_sign_checked']}, sign disagreements "
+              f"{val['surprise_sign_disagree']}, unparseable "
+              f"{val['surprise_unparseable']}")
+        if val["surprise_sign_disagree"] > 0:
+            print("WARNING: provided surprise sign disagrees with "
+                  "actual-forecast sign on "
+                  f"{val['surprise_sign_disagree']} kept event(s).")
     print(f"events in segment {result['n_events_in_segment']}, "
           f"entry-missing {result['n_entry_missing']}, events "
           f"{result['n_events']} (long {result['n_long']} / short "

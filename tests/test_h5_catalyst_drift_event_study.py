@@ -227,3 +227,69 @@ def test_run_study_parquet_integration(tmp_path):
     assert result["calendar_fingerprint"]["sha256"]
     assert result["data_fingerprint"]["sha256"]
     assert len(events) == 12
+
+
+def test_timestamp_utc_and_ts_utc_aliases(tmp_path):
+    t = datetime.datetime(2023, 2, 1, 13, 30, tzinfo=UTC)
+    for ts_col in ("timestamp_utc", "ts_utc"):
+        path = _write_calendar(tmp_path, [], columns={
+            ts_col: [t], "event": ["CPI"], "metric": ["CPI MoM"],
+            "actual": [0.4], "forecast": [0.3],
+            "surprise": [0.1], "gold_sign_expected": [-1]})
+        events, info = load_calendar(path)
+        assert len(events) == 1
+        assert info["column_mapping"]["release_ts"] == ts_col
+        assert events[0].direction == -1
+
+
+def test_gold_sign_expected_validated_not_applied(tmp_path):
+    t = datetime.datetime(2023, 2, 1, 13, 30, tzinfo=UTC)
+    # Row 1: hawkish surprise, provided sign -1 agrees.
+    # Row 2: dovish surprise, provided sign -1 MISMATCHES (should be
+    # +1); direction must remain +1 (not re-inverted to provided).
+    # Row 3: unparseable provided sign.
+    path = _write_calendar(tmp_path, [], columns={
+        "timestamp_utc": [t, t, t],
+        "event": ["CPI", "CPI", "NFP"],
+        "metric": ["CPI MoM", "CPI MoM", "NFP Change"],
+        "actual": [0.4, 0.2, 250.0],
+        "forecast": [0.3, 0.3, 200.0],
+        "surprise": [0.1, -0.1, 50.0],
+        "gold_sign_expected": ["-1", "-1", "???"]})
+    events, info = load_calendar(path)
+    assert [e.direction for e in events] == [-1, 1, -1]
+    val = info["validation"]
+    assert val["gold_sign_expected_present"] is True
+    assert val["gold_sign_agree"] == 1
+    assert val["gold_sign_mismatch"] == 1
+    assert val["gold_sign_unparseable"] == 1
+    # String long/short forms parse.
+    path2 = _write_calendar(tmp_path, [], columns={
+        "timestamp_utc": [t, t], "event": ["CPI", "NFP"],
+        "actual": [0.2, 250.0], "forecast": [0.3, 200.0],
+        "gold_sign_expected": ["long", "short"]})
+    events2, info2 = load_calendar(path2)
+    assert [e.direction for e in events2] == [1, -1]
+    assert info2["validation"]["gold_sign_agree"] == 2
+    assert info2["validation"]["gold_sign_mismatch"] == 0
+
+
+def test_provided_surprise_sign_check(tmp_path):
+    t = datetime.datetime(2023, 2, 1, 13, 30, tzinfo=UTC)
+    path = _write_calendar(tmp_path, [], columns={
+        "timestamp_utc": [t, t, t],
+        "event": ["CPI", "CPI", "NFP"],
+        "actual": [0.4, 0.2, 250.0],
+        "forecast": [0.3, 0.3, 200.0],
+        # Row 2 provided surprise sign disagrees with actual-forecast.
+        "surprise": [0.1, 0.1, None],
+        "gold_sign_expected": [-1, 1, -1]})
+    events, info = load_calendar(path)
+    assert len(events) == 3
+    val = info["validation"]
+    assert val["surprise_column_present"] is True
+    assert val["surprise_sign_checked"] == 2
+    assert val["surprise_sign_disagree"] == 1
+    assert val["surprise_unparseable"] == 1
+    # Direction still from actual-forecast, not provided surprise.
+    assert events[1].direction == 1
